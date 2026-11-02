@@ -1,9 +1,6 @@
 // gifframe_tests.nv — the canvas, the frames, the disposal methods,
 // interlace and the loop extension, against the GIF89a specification's
 // sections 18, 20, 23 and the NETSCAPE 2.0 Application Extension.
-//
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: gif-nv.gifframe.<fn>`.
 
 use std.test
 use std.list

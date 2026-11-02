@@ -1,9 +1,6 @@
 // giflzw_tests.nv — GIF's variable-width LZW, against the GIF89a
 // specification's appendix F.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: gif-nv.giflzw.<fn>`.
-//
 // THE THREE PLACES GIF'S LZW DIFFERS from the textbook algorithm are
 // what this suite is about: the codes are packed least significant bit
 // first, the width starts one above the minimum code size and grows to
@@ -126,6 +123,14 @@ fn test_the_appendix_f_worked_stream_round_trips() [io]
                     match giflzw.feed(step.0, bytes.from_byte_list([0x1C, 0xDC, 0x33, 0xA0, 0x02]))
                         Ok(more) => test.assert(bytes.len(more.1) >= 0)
                         Err(e)   => test.fail(e.message())
+
+    test.case("a frame much larger than the feed reserves room for what the feed can hold")
+    match giflzw.decoder(2, 100000)
+        Err(e) => test.fail(e.message())
+        Ok(d)  =>
+            match giflzw.feed(d, bytes.from_byte_list([0x8C, 0x2D, 0x99, 0x87, 0x2A]))
+                Err(e)   => test.fail(e.message())
+                Ok(step) => test.assert(bytes.len(step.1) < 100000)
 
 @test
 fn test_the_encoder_writes_a_stream_the_decoder_reads_back() [io]

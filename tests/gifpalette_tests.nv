@@ -1,9 +1,6 @@
 // gifpalette_tests.nv — the colour tables, the transparent index and
 // the median-cut quantiser, against the GIF89a specification's
 // sections 18, 19, 20 and 23.
-//
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: gif-nv.gifpalette.<fn>`.
 
 use std.test
 use std.list

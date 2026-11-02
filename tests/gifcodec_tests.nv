@@ -1,9 +1,6 @@
 // gifcodec_tests.nv — the feed-and-drain decoder and the encoder,
 // against the GIF89a specification's sections 17 to 26.
 //
-// RED ON PURPOSE: every body under `src/` is a `todo()`, so every
-// assertion here reaches `not implemented: gif-nv.<module>.<fn>`.
-//
 // THE HEADER USED THROUGHOUT is the thirteen bytes of a GIF89a file
 // with a 64-by-32 canvas and no global colour table.
 

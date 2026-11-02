@@ -9,12 +9,6 @@ measured against are the Rust crate [`gif`](https://docs.rs/gif) and
 [Pillow](https://pillow.readthedocs.io/). This package decodes GIF
 streams frame by frame and encodes them.
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is
-declared with its full signature, but every body is a `todo()` that
-panics when called. The package is published so its design can be
-reviewed and depended on before it is implemented. Version 0.1.0 will
-be the first working release.
-
 ## What a GIF is
 
 A GIF file is a **header**, a **logical screen descriptor**, and then a
@@ -98,10 +92,9 @@ fn main() [io]
             println("${first.width} by ${first.height} at ${first.left},${first.top}")
 ```
 
-Build and test with `novo pkg build` and `novo test`. Today `novo test`
-fails on purpose: every test reaches a
-`not implemented: gif-nv.<module>.<fn>` panic. The tests are the
-specification the implementation will have to satisfy.
+Build and test with `novo pkg build` and `novo test`. The suites under
+`tests/` are written against the specification's own sections and
+appendix, and they are what the implementation is measured by.
 
 ## What the package contains
 
@@ -235,20 +228,6 @@ The suite is written against the GIF89a specification itself.
 - The **NETSCAPE 2.0 Application Extension** fixes the loop count's two
   bytes, and the three states `GifLoop` distinguishes are asserted
   separately.
-
-Today every one of those assertions reaches a `not implemented` panic.
-
-## Implementation status
-
-| Area | Status |
-| --- | --- |
-| Colour tables, transparency, median cut, dithering | declared, not implemented |
-| Canvas, frames, disposal, interlace, loop extension | declared, not implemented |
-| LZW decoding and encoding | declared, not implemented |
-| Feed-and-drain decoding | declared, not implemented |
-| Encoding, still and animated | declared, not implemented |
-| Compositing | not declared — image-nv's |
-| Frame differencing | not declared |
 
 ## Licence
 

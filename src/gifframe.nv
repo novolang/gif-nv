@@ -37,6 +37,7 @@
 // separate function precisely so that reading a file never silently
 // changes it.
 
+use giffault
 use gifpalette
 
 // The largest canvas dimension GIF's two-byte fields can express.
@@ -173,7 +174,12 @@ pub struct GifFrame
 //         Err(e) => println(e.message())
 // ```
 pub fn screen(width: Int, height: Int) -> Result<GifScreen, GifFault> []
-    todo("gif-nv.gifframe.screen")
+    if width < 1 or width > GIF_MAX_DIMENSION
+        return Err(GifFrameTooLarge(width, height, GIF_MAX_DIMENSION, GIF_MAX_DIMENSION))
+    if height < 1 or height > GIF_MAX_DIMENSION
+        return Err(GifFrameTooLarge(width, height, GIF_MAX_DIMENSION, GIF_MAX_DIMENSION))
+    Ok(GifScreen { width: width, height: height, global_palette: None,
+                   background_index: 0, aspect_ratio: 0 })
 
 // The same canvas with a global colour table.
 //
@@ -192,7 +198,8 @@ pub fn screen(width: Int, height: Int) -> Result<GifScreen, GifFault> []
 //                 None    => println("no global table")
 // ```
 pub fn with_global_palette(s: GifScreen, p: GifPalette) -> GifScreen []
-    todo("gif-nv.gifframe.with_global_palette")
+    GifScreen { width: s.width, height: s.height, global_palette: Some(p),
+                background_index: s.background_index, aspect_ratio: s.aspect_ratio }
 
 // The colour table that applies to a frame: its own if it has one, the
 // canvas's global table otherwise, and `None` when it has neither.
@@ -216,7 +223,9 @@ pub fn with_global_palette(s: GifScreen, p: GifPalette) -> GifScreen []
 //                 None    => println("neither table exists — the stream cannot be drawn")
 // ```
 pub fn palette_for(s: GifScreen, f: GifFrame) -> ?GifPalette []
-    todo("gif-nv.gifframe.palette_for")
+    match f.local_palette
+        Some(local) => Some(local)
+        None        => s.global_palette
 
 // A frame at a position, with its pixels and every option at its
 // default: no local table, not interlaced, no transparency, no delay,
@@ -230,7 +239,20 @@ pub fn palette_for(s: GifScreen, f: GifFrame) -> ?GifPalette []
 //     println("${gifframe.frame(0, 0, 2, 2, bytes.from_byte_list([0, 1, 1, 0])).width}")   // 2
 // ```
 pub fn frame(left: Int, top: Int, width: Int, height: Int, indices: Bytes) -> GifFrame []
-    todo("gif-nv.gifframe.frame")
+    GifFrame { left: left, top: top, width: width, height: height,
+               local_palette: None, interlaced: false, transparent_index: None,
+               delay_cs: 0, disposal: GifDisposeUnspecified, user_input: false,
+               indices: indices }
+
+// The frame with one thing changed, and everything else carried over.
+// The six builders below differ only in which field they replace, and
+// each of them would otherwise repeat all eleven field assignments.
+fn changed(f: GifFrame, local: ?GifPalette, interlaced: Bool, transparent: ?Int, delay_cs: Int,
+           disposal: GifDisposal) -> GifFrame
+    GifFrame { left: f.left, top: f.top, width: f.width, height: f.height,
+               local_palette: local, interlaced: interlaced,
+               transparent_index: transparent, delay_cs: delay_cs,
+               disposal: disposal, user_input: f.user_input, indices: f.indices }
 
 // The same frame with a local colour table.
 //
@@ -248,7 +270,7 @@ pub fn frame(left: Int, top: Int, width: Int, height: Int, indices: Bytes) -> Gi
 //         None    => println("no local table")
 // ```
 pub fn with_local_palette(f: GifFrame, p: GifPalette) -> GifFrame []
-    todo("gif-nv.gifframe.with_local_palette")
+    changed(f, Some(p), f.interlaced, f.transparent_index, f.delay_cs, f.disposal)
 
 // The same frame with a delay, in hundredths of a second.
 //
@@ -265,7 +287,7 @@ pub fn with_local_palette(f: GifFrame, p: GifPalette) -> GifFrame []
 //     println("${gifframe.with_delay(gifframe.frame(0, 0, 1, 1, bytes.from_byte_list([0])), 4).delay_cs}")   // 4
 // ```
 pub fn with_delay(f: GifFrame, centiseconds: Int) -> GifFrame []
-    todo("gif-nv.gifframe.with_delay")
+    changed(f, f.local_palette, f.interlaced, f.transparent_index, centiseconds, f.disposal)
 
 // The same frame with a disposal method.
 //
@@ -278,7 +300,7 @@ pub fn with_delay(f: GifFrame, centiseconds: Int) -> GifFrame []
 //     println(gifframe.disposal_name(gifframe.disposal_of(f)))
 // ```
 pub fn with_disposal(f: GifFrame, d: GifDisposal) -> GifFrame []
-    todo("gif-nv.gifframe.with_disposal")
+    changed(f, f.local_palette, f.interlaced, f.transparent_index, f.delay_cs, d)
 
 // The same frame with a transparent colour index.
 //
@@ -292,7 +314,7 @@ pub fn with_disposal(f: GifFrame, d: GifDisposal) -> GifFrame []
 //         None    => println("none")
 // ```
 pub fn with_transparent(f: GifFrame, index: Int) -> GifFrame []
-    todo("gif-nv.gifframe.with_transparent")
+    changed(f, f.local_palette, f.interlaced, Some(index), f.delay_cs, f.disposal)
 
 // The same frame marked as interlaced, for an encoder that wants the
 // file's rows stored in the four-pass order.
@@ -309,7 +331,7 @@ pub fn with_transparent(f: GifFrame, index: Int) -> GifFrame []
 //     println("${gifframe.with_interlace(gifframe.frame(0, 0, 1, 1, bytes.from_byte_list([0])), true).interlaced}")
 // ```
 pub fn with_interlace(f: GifFrame, interlaced: Bool) -> GifFrame []
-    todo("gif-nv.gifframe.with_interlace")
+    changed(f, f.local_palette, interlaced, f.transparent_index, f.delay_cs, f.disposal)
 
 // The frame's disposal method.
 //
@@ -321,7 +343,7 @@ pub fn with_interlace(f: GifFrame, interlaced: Bool) -> GifFrame []
 //     println(gifframe.disposal_name(gifframe.disposal_of(gifframe.frame(0, 0, 1, 1, bytes.from_byte_list([0])))))
 // ```
 pub fn disposal_of(f: GifFrame) -> GifDisposal []
-    todo("gif-nv.gifframe.disposal_of")
+    f.disposal
 
 // The disposal method's name: `"unspecified"`, `"keep"`,
 // `"background"`, `"restore"`.
@@ -333,7 +355,11 @@ pub fn disposal_of(f: GifFrame) -> GifDisposal []
 //     println(gifframe.disposal_name(GifDisposeRestore))   // restore
 // ```
 pub fn disposal_name(d: GifDisposal) -> Str []
-    todo("gif-nv.gifframe.disposal_name")
+    match d
+        GifDisposeUnspecified => "unspecified"
+        GifDisposeKeep        => "keep"
+        GifDisposeBackground  => "background"
+        GifDisposeRestore     => "restore"
 
 // The three-bit code the file stores for a disposal method: 0, 1, 2, 3.
 //
@@ -344,7 +370,11 @@ pub fn disposal_name(d: GifDisposal) -> Str []
 //     println("${gifframe.disposal_code(GifDisposeBackground)}")   // 2
 // ```
 pub fn disposal_code(d: GifDisposal) -> Int []
-    todo("gif-nv.gifframe.disposal_code")
+    match d
+        GifDisposeUnspecified => 0
+        GifDisposeKeep        => 1
+        GifDisposeBackground  => 2
+        GifDisposeRestore     => 3
 
 // The disposal method a code names.  4 to 7 are reserved and answer
 // `GifDisposeUnspecified`, which is what every renderer does with
@@ -357,7 +387,11 @@ pub fn disposal_code(d: GifDisposal) -> Int []
 //     println(gifframe.disposal_name(gifframe.disposal_from_code(6)))   // unspecified
 // ```
 pub fn disposal_from_code(code: Int) -> GifDisposal []
-    todo("gif-nv.gifframe.disposal_from_code")
+    match code
+        1 => GifDisposeKeep
+        2 => GifDisposeBackground
+        3 => GifDisposeRestore
+        _ => GifDisposeUnspecified
 
 // Whether a frame's rectangle is entirely inside a canvas.
 //
@@ -371,7 +405,11 @@ pub fn disposal_from_code(code: Int) -> GifDisposal []
 //         Ok(s)  => println("${gifframe.fits_screen(s, gifframe.frame(3, 3, 2, 2, bytes.from_byte_list([0, 0, 0, 0])))}")
 // ```
 pub fn fits_screen(s: GifScreen, f: GifFrame) -> Bool []
-    todo("gif-nv.gifframe.fits_screen")
+    if f.left < 0 or f.top < 0
+        return false
+    if f.width < 0 or f.height < 0
+        return false
+    f.left + f.width <= s.width and f.top + f.height <= s.height
 
 // The source row each destination row comes from, in the four-pass
 // interlaced order.
@@ -393,7 +431,20 @@ pub fn fits_screen(s: GifScreen, f: GifFrame) -> Bool []
 //     println("${list.get(order, 1)}")          // 8 is out of range, so pass 2 starts: 4
 // ```
 pub fn interlace_row_order(height: Int) -> [Int] []
-    todo("gif-nv.gifframe.interlace_row_order")
+    var rows: [Int] = []
+    for row in 0..height
+        if row % 8 == 0
+            list.push(rows, row)
+    for row in 0..height
+        if row % 8 == 4
+            list.push(rows, row)
+    for row in 0..height
+        if row % 4 == 2
+            list.push(rows, row)
+    for row in 0..height
+        if row % 2 == 1
+            list.push(rows, row)
+    rows
 
 // Whether an animation plays without end.
 //
@@ -404,7 +455,9 @@ pub fn interlace_row_order(height: Int) -> [Int] []
 //     println("${gifframe.plays_forever(GifLoopAbsent)}")   // false
 // ```
 pub fn plays_forever(l: GifLoop) -> Bool []
-    todo("gif-nv.gifframe.plays_forever")
+    match l
+        GifLoopForever => true
+        _              => false
 
 // The loop a NETSCAPE 2.0 count means, or `GifLoopCountOutOfRange`.
 //
@@ -417,7 +470,13 @@ pub fn plays_forever(l: GifLoop) -> Bool []
 //         Err(e) => println(e.message())
 // ```
 pub fn loop_from_count(count: Int) -> Result<GifLoop, GifFault> []
-    todo("gif-nv.gifframe.loop_from_count")
+    if count < 0
+        return Err(GifLoopCountOutOfRange(count))
+    if count > 65535
+        return Err(GifLoopCountOutOfRange(count))
+    if count == 0
+        return Ok(GifLoopForever)
+    Ok(GifLoopCount(count))
 
 // The delay a browser will actually use, in hundredths of a second.
 //
@@ -435,7 +494,9 @@ pub fn loop_from_count(count: Int) -> Result<GifLoop, GifFault> []
 //     println("${gifframe.browser_delay_cs(4)}")    // 4
 // ```
 pub fn browser_delay_cs(delay_cs: Int) -> Int []
-    todo("gif-nv.gifframe.browser_delay_cs")
+    if delay_cs < 2
+        return 10
+    delay_cs
 
 // How long a sequence of frames runs, in hundredths of a second, as
 // the file states the delays.
@@ -449,4 +510,7 @@ pub fn browser_delay_cs(delay_cs: Int) -> Int []
 //     println("${gifframe.total_duration_cs([a, a])}")   // 8
 // ```
 pub fn total_duration_cs(frames: [GifFrame]) -> Int []
-    todo("gif-nv.gifframe.total_duration_cs")
+    var total = 0
+    for f in frames
+        total = total + f.delay_cs
+    total

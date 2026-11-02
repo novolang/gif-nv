@@ -1,0 +1,60 @@
+// hostile_tests.nv — a frame that declares more pixels than the reader's ceiling.
+
+use std.test
+use std.list
+use std.bytes
+use std.time
+use giffault
+use gifread
+
+// A one-by-one canvas with a two-entry table, then an image block that
+// declares `w` by `h` indices and carries a short LZW payload.
+fn declared_frame(w: Int, h: Int) -> Bytes
+    bytes.from_byte_list([0x47, 0x49, 0x46, 0x38, 0x39, 0x61,
+                          0x01, 0x00, 0x01, 0x00,
+                          0xF0, 0x00, 0x00,
+                          0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF,
+                          0x2C, 0x00, 0x00, 0x00, 0x00, w & 255, w >> 8, h & 255, h >> 8, 0x00,
+                          0x02, 0x02, 0x44, 0x01, 0x00, 0x3B])
+
+@test
+fn a_frame_declaring_four_billion_pixels_is_refused()
+    match gifread.decode_all(declared_frame(65535, 65535), gifread.default_options())
+        Err(GifCanvasTooLarge(_, _, _, _)) => ()
+        Err(_)                             => test.fail("wrong fault")
+        Ok(_)                              => test.fail("accepted")
+
+@test
+fn an_honest_small_frame_still_decodes()
+    match gifread.decode_all(declared_frame(1, 1), gifread.default_options())
+        Ok(events) => test.assert(list.len(events) >= 2)
+        Err(_)     => test.fail("refused")
+
+// A comment extension of 100000 one-byte sub-blocks.
+fn many_sub_blocks() -> Bytes
+    var out: [Int] = [0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0, 1, 0, 0x00, 0, 0, 0x21, 0xFE]
+    var i = 0
+    while i < 100000
+        list.push(out, 1)
+        list.push(out, 0x61)
+        i = i + 1
+    list.push(out, 0)
+    list.push(out, 0x3B)
+    bytes.from_byte_list(out)
+
+@test
+fn many_one_byte_sub_blocks_are_read_in_linear_time() [io, time]
+    let started = time.now()
+    let r = gifread.decode_all(many_sub_blocks(), gifread.default_options())
+    let took = time.now() - started
+    test.assert(took < 3.0)
+    match r
+        Ok(events) =>
+            var comment = 0
+            for e in events
+                match e
+                    GifCommentRead(text) =>
+                        comment = bytes.len(text)
+                    _                    => ()
+            test.assert(comment == 100000)
+        Err(_)     => test.fail("the file is well formed")

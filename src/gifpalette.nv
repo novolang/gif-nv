@@ -33,6 +33,7 @@
 // and it needs no random numbers — which is what lets it live in a
 // package that declares no effects.
 
+use giffault
 use srgb
 
 // The largest colour table GIF permits.
@@ -76,6 +77,30 @@ pub enum GifDither
     // change is what a viewer sees as crawling.
     GifDitherOrdered
 
+// Whether a count is one of the eight sizes the three-bit exponent can
+// express: 2, 4, 8, 16, 32, 64, 128, 256.
+//
+// A power of two from 2 to `GIF_MAX_COLORS` — tested by the bit the
+// power-of-two test asks about, not by a loop, so a caller reaches it
+// once per table rather than once per entry.
+fn is_table_size(n: Int) -> Bool
+    n >= 2 and n <= GIF_MAX_COLORS and (n & (n - 1)) == 0
+
+// The smallest expressible size at or above a count, which is what a
+// table of that many colours must be padded to.  Two at the bottom,
+// `GIF_MAX_COLORS` at the top.
+fn next_table_size(n: Int) -> Int
+    if n <= 2
+        return 2
+    var size = 2
+    while size < n
+        size = size * 2
+    if size > GIF_MAX_COLORS
+        // cov: skip — doubling from 2 reaches 256 at every n a caller passes:
+        // `median_cut` refuses above 256 and `palette_padded` panics there.
+        return GIF_MAX_COLORS
+    size
+
 // A colour table, or `GifBadTableSize`.
 //
 // The format stores a table's size as a three-bit exponent, so the
@@ -94,7 +119,9 @@ pub enum GifDither
 //         Err(e) => println(e.message())
 // ```
 pub fn palette(colors: [Srgb8]) -> Result<GifPalette, GifFault> []
-    todo("gif-nv.gifpalette.palette")
+    if not is_table_size(list.len(colors))
+        return Err(GifBadTableSize(0, list.len(colors)))
+    Ok(GifPalette { colors: list.clone(colors) })
 
 // A colour table padded up to the next size the format can express.
 //
@@ -110,7 +137,19 @@ pub fn palette(colors: [Srgb8]) -> Result<GifPalette, GifFault> []
 //     println("${gifpalette.color_count(p)}")   // 4
 // ```
 pub fn palette_padded(colors: [Srgb8]) -> GifPalette []
-    todo("gif-nv.gifpalette.palette_padded")
+    let n = list.len(colors)
+    if n > GIF_MAX_COLORS
+        // cov: skip — a panic no test can catch, and no caller inside the
+        // package reaches it: `median_cut` refuses a larger `wanted` first.
+        core.panic.panic("gif-nv.gifpalette.palette_padded: a GIF table holds 256 colours, so quantise first")
+    let size = next_table_size(n)
+    var out: [Srgb8] = []
+    for i in 0..size
+        if i < n
+            list.push(out, list.get(colors, i))
+        else
+            list.push(out, srgb.black())
+    GifPalette { colors: out }
 
 // How many entries the table holds.
 //
@@ -122,7 +161,7 @@ pub fn palette_padded(colors: [Srgb8]) -> GifPalette []
 //     println("${gifpalette.color_count(gifpalette.palette_padded([srgb.white()]))}")   // 2
 // ```
 pub fn color_count(p: GifPalette) -> Int []
-    todo("gif-nv.gifpalette.color_count")
+    list.len(p.colors)
 
 // The three-bit size exponent the file stores: `log2(count) - 1`.
 //
@@ -134,7 +173,12 @@ pub fn color_count(p: GifPalette) -> Int []
 //     println("${gifpalette.size_exponent(gifpalette.palette_padded([srgb.white()]))}")   // 0
 // ```
 pub fn size_exponent(p: GifPalette) -> Int []
-    todo("gif-nv.gifpalette.size_exponent")
+    var n = list.len(p.colors)
+    var exponent = 0
+    while n > 2
+        n = n / 2
+        exponent = exponent + 1
+    exponent
 
 // The colour an index names, or `None` when the index is past the end
 // of the table.
@@ -149,7 +193,10 @@ pub fn size_exponent(p: GifPalette) -> Int []
 //         None    => println("out of the table")
 // ```
 pub fn color_at(p: GifPalette, index: Int) -> ?Srgb8 []
-    todo("gif-nv.gifpalette.color_at")
+    if index < 0 or index >= list.len(p.colors)
+        return None
+    let c = list.get(p.colors, index)
+    Some(c)
 
 // The colour an index names, WITH its alpha: fully transparent when
 // the index is the frame's transparent one, fully opaque otherwise.
@@ -169,7 +216,14 @@ pub fn color_at(p: GifPalette, index: Int) -> ?Srgb8 []
 //         None     => println("out of the table")
 // ```
 pub fn resolve(p: GifPalette, index: Int, transparent_index: Int) -> ?Srgba8 []
-    todo("gif-nv.gifpalette.resolve")
+    match color_at(p, index)
+        None    => None
+        Some(c) =>
+            let alpha = if index == transparent_index
+                0
+            else
+                255
+            Some(srgb.with_alpha(c, alpha))
 
 // The index of the entry nearest this colour, by squared distance in
 // sRGB.
@@ -191,7 +245,32 @@ pub fn resolve(p: GifPalette, index: Int, transparent_index: Int) -> ?Srgba8 []
 //     println("${gifpalette.nearest_index(p, srgb.rgb8(250, 250, 250))}")   // 1
 // ```
 pub fn nearest_index(p: GifPalette, c: Srgb8) -> Int []
-    todo("gif-nv.gifpalette.nearest_index")
+    var best = 0
+    var best_distance: ?Int = None
+    for i in 0..list.len(p.colors)
+        let e = list.get(p.colors, i)
+        let dr = e.r - c.r
+        let dg = e.g - c.g
+        let db = e.b - c.b
+        let distance = dr * dr + dg * dg + db * db
+        let closer = match best_distance
+            Some(d) => distance < d
+            None    => true
+        if closer
+            best_distance = Some(distance)
+            best = i
+    best
+
+// Whether one colour is already an entry of the table.  The linear
+// scan `covers` is built from, and the reason both compare packed
+// integers: three `==` per entry is three times the work for the same
+// answer.
+fn has_color(p: GifPalette, c: Srgb8) -> Bool
+    let wanted = srgb.pack_rgb(c)
+    for i in 0..list.len(p.colors)
+        if srgb.pack_rgb(list.get(p.colors, i)) == wanted
+            return true
+    false
 
 // Whether every colour in this list is already in the table.
 //
@@ -209,7 +288,10 @@ pub fn nearest_index(p: GifPalette, c: Srgb8) -> Int []
 //     println("${gifpalette.covers(p, [srgb.white()])}")   // true
 // ```
 pub fn covers(p: GifPalette, colors: [Srgb8]) -> Bool []
-    todo("gif-nv.gifpalette.covers")
+    for c in colors
+        if not has_color(p, c)
+            return false
+    true
 
 // The distinct colours in a pixel buffer, in first-seen order, up to
 // `limit`.
@@ -228,7 +310,105 @@ pub fn covers(p: GifPalette, colors: [Srgb8]) -> Bool []
 //     println("${list.len(gifpalette.distinct_colors(px, 256))}")   // 2
 // ```
 pub fn distinct_colors(pixels: [Srgb8], limit: Int) -> [Srgb8] []
-    todo("gif-nv.gifpalette.distinct_colors")
+    var seen: [Int] = []
+    var out: [Srgb8] = []
+    var i = 0
+    while i < list.len(pixels) and list.len(out) < limit
+        let c = list.get(pixels, i)
+        let key = srgb.pack_rgb(c)
+        if not list.contains(seen, key)
+            list.push(seen, key)
+            list.push(out, c)
+        i = i + 1
+    out
+
+// One channel of a colour, chosen by number: 0 red, 1 green, 2 blue.
+// The axis is an `Int` rather than three near-identical helpers because
+// median cut picks its axis at run time.
+fn channel(c: Srgb8, axis: Int) -> Int
+    if axis == 0
+        return c.r
+    if axis == 1
+        return c.g
+    c.b
+
+// How far a box's colours spread along one axis.  Zero means every
+// colour in the box agrees on that channel, which is what makes a box
+// unsplittable when it is zero on all three.
+fn channel_range(box: [Srgb8], axis: Int) -> Int
+    var lo = 255
+    var hi = 0
+    for c in box
+        let v = channel(c, axis)
+        if v < lo
+            lo = v
+        if v > hi
+            hi = v
+    hi - lo
+
+// The axis a box should be split along: the one it is widest on, with
+// red, then green, then blue breaking a tie.  `-1` when the box is a
+// single colour and cannot be split at all.
+fn splittable_axis(box: [Srgb8]) -> ?Int
+    let red_range = channel_range(box, 0)
+    let green_range = channel_range(box, 1)
+    let blue_range = channel_range(box, 2)
+    if red_range == 0 and green_range == 0 and blue_range == 0
+        return None
+    if red_range >= green_range and red_range >= blue_range
+        return Some(0)
+    if green_range >= blue_range
+        return Some(1)
+    Some(2)
+
+// The box to split next: the one holding the most colours, among the
+// boxes that can still be split.  The FIRST such box on a tie, which is
+// what makes the whole quantiser deterministic.
+fn splittable_box(boxes: [[Srgb8]]) -> ?(Int, Int)
+    var best: ?(Int, Int) = None
+    var best_count = 0
+    for i in 0..list.len(boxes)
+        let box = list.get(boxes, i)
+        match splittable_axis(box)
+            Some(axis) =>
+                let count = list.len(box)
+                if count > best_count
+                    best_count = count
+                    best = Some((i, axis))
+            None       => ()
+    best
+
+// A box's colours ordered along one axis.
+//
+// The sort key carries the packed colour after the channel, so no two
+// distinct colours ever tie: without that the order would be
+// unspecified and two runs of the same quantiser could disagree.
+fn by_axis(box: [Srgb8], axis: Int) -> [Srgb8]
+    list.sort_by(list.clone(box), c => channel(c, axis) * 16777216 + srgb.pack_rgb(c))
+
+// A box cut in two at the median: the lower half by count on its widest
+// axis, and the rest.  Both halves are non-empty, which is why the
+// caller only splits a box it found splittable.
+fn halve(box: [Srgb8], axis: Int) -> ([Srgb8], [Srgb8])
+    let ordered = by_axis(box, axis)
+    let cut = list.len(ordered) / 2
+    let low = list.slice(ordered, 0, cut)
+    let high = list.slice(ordered, cut, list.len(ordered))
+    (low, high)
+
+// What a box contributes to the palette: the mean of its colours,
+// rounded to nearest rather than truncated, so that a box holding one
+// colour answers that colour exactly.
+fn box_average(box: [Srgb8]) -> Srgb8
+    var red = 0
+    var green = 0
+    var blue = 0
+    for c in box
+        red = red + c.r
+        green = green + c.g
+        blue = blue + c.b
+    let n = list.len(box)
+    srgb.rgb8((red + n / 2) / n, (green + n / 2) / n, (blue + n / 2) / n)
 
 // A palette of at most `wanted` colours chosen by median cut.
 //
@@ -251,7 +431,31 @@ pub fn distinct_colors(pixels: [Srgb8], limit: Int) -> [Srgb8] []
 //         Err(e) => println(e.message())
 // ```
 pub fn median_cut(pixels: [Srgb8], wanted: Int) -> Result<GifPalette, GifFault> []
-    todo("gif-nv.gifpalette.median_cut")
+    if wanted < 1 or wanted > GIF_MAX_COLORS
+        return Err(GifTooManyColors(wanted, GIF_MAX_COLORS))
+    let target = next_table_size(wanted)
+    let distinct = distinct_colors(pixels, GIF_MAX_COLORS)
+    var boxes: [[Srgb8]] = []
+    if list.len(distinct) > 0
+        list.push(boxes, list.clone(distinct))
+    var splitting = list.len(boxes) < target
+    while splitting
+        match splittable_box(boxes)
+            None             =>
+                splitting = false
+            Some((at, axis)) =>
+                let box = list.get(boxes, at)
+                let halves = halve(box, axis)
+                let (low, high) = halves
+                boxes[at] = list.clone(low)
+                list.push(boxes, list.clone(high))
+                if list.len(boxes) >= target
+                    splitting = false
+    var colors: [Srgb8] = []
+    for box in boxes
+        list.push(colors, box_average(box))
+    let quantised = palette_padded(colors)
+    Ok(quantised)
 
 // A palette for a whole animation: median cut over every frame's
 // pixels at once.
@@ -271,7 +475,11 @@ pub fn median_cut(pixels: [Srgb8], wanted: Int) -> Result<GifPalette, GifFault> 
 //         Err(e) => println(e.message())
 // ```
 pub fn median_cut_shared(frames: [[Srgb8]], wanted: Int) -> Result<GifPalette, GifFault> []
-    todo("gif-nv.gifpalette.median_cut_shared")
+    var all: [Srgb8] = []
+    for frame in frames
+        for c in frame
+            list.push(all, c)
+    median_cut(all, wanted)
 
 // The dither's name: `"none"`, `"floyd-steinberg"`, `"ordered"`.
 //
@@ -282,7 +490,107 @@ pub fn median_cut_shared(frames: [[Srgb8]], wanted: Int) -> Result<GifPalette, G
 //     println(gifpalette.dither_name(GifDitherNone))   // none
 // ```
 pub fn dither_name(d: GifDither) -> Str []
-    todo("gif-nv.gifpalette.dither_name")
+    match d
+        GifDitherNone           => "none"
+        GifDitherFloydSteinberg => "floyd-steinberg"
+        GifDitherOrdered        => "ordered"
+
+// Floyd–Steinberg's four weights: seven sixteenths to the pixel to the
+// right, three to the one below-left, five to the one below and one to
+// the one below-right.  A pixel on the frame's edge has no neighbour
+// there and the error it would have carried is dropped, which is what
+// every implementation does and why a dithered edge is slightly darker
+// than its interior.
+fn spread(var errors: [Int], i: Int, error: Int, cols: Int, count: Int)
+    let x = i % cols
+    if x + 1 < cols
+        errors[i + 1] = list.get(errors, i + 1) + error * 7 / 16
+    if i + cols < count
+        let below = i + cols
+        if x > 0
+            errors[below - 1] = list.get(errors, below - 1) + error * 3 / 16
+        errors[below] = list.get(errors, below) + error * 5 / 16
+        if x + 1 < cols
+            errors[below + 1] = list.get(errors, below + 1) + error * 1 / 16
+
+// One 2-by-2 block of the Bayer matrix, at bit `k` of a coordinate pair.
+fn quadrant(x: Int, y: Int) -> Int
+    if x == 1 and y == 0
+        return 2
+    if x == 0 and y == 1
+        return 3
+    if x == 1 and y == 1
+        return 1
+    0
+
+// The ordered dither's threshold for a pixel: the 8-by-8 Bayer matrix,
+// built from its own recursion rather than stored as a table of 64
+// numbers.  Each of the three bit pairs of the coordinates picks one
+// quadrant of the next finer block, so the value is in `0 ..= 63` and
+// tiles every eight pixels in both directions.
+fn bayer(x: Int, y: Int) -> Int
+    var value = 0
+    var k = 0
+    while k < 3
+        value = value * 4 + quadrant((x >> k) & 1, (y >> k) & 1)
+        k = k + 1
+    value
+
+// No dithering at all: each pixel takes the entry nearest it.
+fn quantize_none(pixels: [Srgb8], p: GifPalette) -> Bytes
+    var out = bytes.zeros(list.len(pixels))
+    for i in 0..list.len(pixels)
+        bytes.set_u8(out, i, nearest_index(p, list.get(pixels, i)))
+    out
+
+// Floyd–Steinberg: the error at each pixel is carried into the four
+// neighbours ahead of it in scan order.  The working buffer is a
+// channel of `Int` per pixel, because an error in `-255 ..= 255` does
+// not fit a byte and rounding it once per pixel is what keeps a
+// gradient smooth instead of banded.
+fn quantize_floyd_steinberg(pixels: [Srgb8], p: GifPalette, width: Int) -> Bytes
+    let count = list.len(pixels)
+    let cols = if width >= 1
+        width
+    else
+        1
+    var red: [Int] = list.zeros(count)
+    var green: [Int] = list.zeros(count)
+    var blue: [Int] = list.zeros(count)
+    var out = bytes.zeros(count)
+    for i in 0..count
+        let c = list.get(pixels, i)
+        let r = srgb.clamp_byte(c.r + list.get(red, i))
+        let g = srgb.clamp_byte(c.g + list.get(green, i))
+        let b = srgb.clamp_byte(c.b + list.get(blue, i))
+        let index = nearest_index(p, srgb.rgb8(r, g, b))
+        bytes.set_u8(out, i, index)
+        let chosen = list.get(p.colors, index)
+        spread(var red, i, r - chosen.r, cols, count)
+        spread(var green, i, g - chosen.g, cols, count)
+        spread(var blue, i, b - chosen.b, cols, count)
+    out
+
+// An ordered dither: the 8-by-8 matrix's threshold is added to every
+// channel before the nearest entry is taken.  The shift is at most
+// fifteen levels either way — one Bayer step is 255/512 of a level —
+// so it breaks up a band without moving a colour that is nowhere near
+// a boundary.
+fn quantize_ordered(pixels: [Srgb8], p: GifPalette, width: Int) -> Bytes
+    let count = list.len(pixels)
+    let cols = if width >= 1
+        width
+    else
+        1
+    var out = bytes.zeros(count)
+    for i in 0..count
+        let c = list.get(pixels, i)
+        let shift = (bayer(i % cols, i / cols) - 32) * 255 / 512
+        let r = srgb.clamp_byte(c.r + shift)
+        let g = srgb.clamp_byte(c.g + shift)
+        let b = srgb.clamp_byte(c.b + shift)
+        bytes.set_u8(out, i, nearest_index(p, srgb.rgb8(r, g, b)))
+    out
 
 // A pixel buffer mapped to palette indices, with the error spread as
 // the dither says.
@@ -298,4 +606,7 @@ pub fn dither_name(d: GifDither) -> Str []
 //     println("${bytes.len(ix)}")               // 1
 // ```
 pub fn quantize(pixels: [Srgb8], p: GifPalette, width: Int, d: GifDither) -> Bytes []
-    todo("gif-nv.gifpalette.quantize")
+    match d
+        GifDitherNone           => quantize_none(pixels, p)
+        GifDitherFloydSteinberg => quantize_floyd_steinberg(pixels, p, width)
+        GifDitherOrdered        => quantize_ordered(pixels, p, width)

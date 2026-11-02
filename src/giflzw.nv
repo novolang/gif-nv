@@ -30,6 +30,8 @@
 // that produces too many pixels gets, before the extra pixels are
 // written anywhere.
 
+use giffault
+
 // The largest code width GIF's LZW reaches.
 pub const GIF_LZW_MAX_CODE_SIZE = 12
 
@@ -58,6 +60,28 @@ pub struct GifLzwDecoder
     expected: Int
     // Whether the end code has been seen.
     finished: Bool
+    // The bits fed in that are not yet part of a whole code, and how
+    // many of them there are.  Least significant bit first, which is
+    // the order GIF packs its codes in: a code may straddle the bytes
+    // the caller happened to split its stream at.
+    bits: Int
+    bit_count: Int
+    // How many bytes this decoder has been handed, which is the offset
+    // its refusals are measured from.  An offset inside an image block
+    // rather than inside a file, so `gifread` adds the block's own
+    // offset to turn one into the other.
+    at: Int
+    // The code the last entry expanded, or -1 after a clear.  It is
+    // what makes a code that the table does not hold YET decodable:
+    // such a code is always the previous entry with its own first byte
+    // on the end.
+    previous: Int
+    // The table, in two halves: the code each entry extends, and the
+    // byte it adds.  An entry's bytes are its prefix's bytes followed
+    // by its suffix, and a code below the clear code is a root whose
+    // bytes are the code itself.  The two are as long as the table is.
+    prefix: [Int]
+    suffix: [Int]
 
 // The encoder's state between two frames' worth of pixels.
 pub struct GifLzwEncoder
@@ -86,7 +110,15 @@ pub struct GifLzwEncoder
 //         Err(e) => println(e.message())
 // ```
 pub fn decoder(minimum_code_size: Int, pixel_count: Int) -> Result<GifLzwDecoder, GifFault> []
-    todo("gif-nv.giflzw.decoder")
+    if minimum_code_size < 2 or minimum_code_size > GIF_LZW_MAX_CODE_SIZE
+        return Err(GifBadCodeSize(0, minimum_code_size))
+    let clear = clear_code(minimum_code_size)
+    Ok(GifLzwDecoder { minimum_code_size: minimum_code_size,
+                       code_size: minimum_code_size + 1,
+                       table_size: clear + 2, produced: 0, expected: pixel_count,
+                       finished: false, bits: 0, bit_count: 0, at: 0,
+                       previous: 0 - 1, prefix: list.zeros(clear + 2),
+                       suffix: list.zeros(clear + 2) })
 
 // The decoder's current code width in bits.
 //
@@ -102,7 +134,7 @@ pub fn decoder(minimum_code_size: Int, pixel_count: Int) -> Result<GifLzwDecoder
 //         Err(e) => println(e.message())
 // ```
 pub fn code_size_of(d: GifLzwDecoder) -> Int []
-    todo("gif-nv.giflzw.code_size_of")
+    d.code_size
 
 // The clear code for a minimum code size: `2^minimum_code_size`.
 //
@@ -113,7 +145,7 @@ pub fn code_size_of(d: GifLzwDecoder) -> Int []
 //     println("${giflzw.clear_code(8)}")        // 256
 // ```
 pub fn clear_code(minimum_code_size: Int) -> Int []
-    todo("gif-nv.giflzw.clear_code")
+    1 << minimum_code_size
 
 // The end code for a minimum code size: one above the clear code.
 //
@@ -124,7 +156,130 @@ pub fn clear_code(minimum_code_size: Int) -> Int []
 //     println("${giflzw.end_code(8)}")          // 257
 // ```
 pub fn end_code(minimum_code_size: Int) -> Int []
-    todo("gif-nv.giflzw.end_code")
+    (1 << minimum_code_size) + 1
+
+// How many pixels a table entry expands to, which is the walk down its
+// prefix chain to the root plus the root itself.
+fn entry_length(prefix: [Int], code: Int, clear: Int) -> Int
+    var length = 1
+    var c = code
+    while c >= clear
+        c = list.get(prefix, c)
+        length = length + 1
+    length
+
+// The first pixel of a table entry's expansion, which is the root the
+// walk down its prefix chain ends at.  A root's name is its byte, and
+// that is exactly what makes the entry the table adds next one byte
+// longer than the entry before it.
+fn first_byte(prefix: [Int], code: Int, clear: Int) -> Int
+    var c = code
+    while c >= clear
+        c = list.get(prefix, c)
+    c
+
+// One entry's expansion written into the pixel buffer, LAST byte
+// first, because the walk reaches the bytes in the reverse of the
+// order they are stored in.
+fn write_entry(prefix: [Int], suffix: [Int], code: Int, var out: Bytes, start: Int, clear: Int)
+    var c = code
+    var i = start
+    while c >= clear
+        bytes.set_u8(out, i, list.get(suffix, c))
+        i = i - 1
+        c = list.get(prefix, c)
+    bytes.set_u8(out, i, c)
+
+// The whole of a feed: every code these bytes complete, decoded into
+// the frame's pixels, and the state to carry forward.
+//
+// The answer's pixel buffer is this call's alone — a caller that fed
+// half a stream gets half a frame — and `base` is where this call's
+// pixels start in it, because `produced` counts the whole frame.
+fn pump(d: GifLzwDecoder, raw: Bytes) -> Result<(GifLzwDecoder, Bytes), GifFault>
+    let minimum = d.minimum_code_size
+    let clear = clear_code(minimum)
+    let end = end_code(minimum)
+    var prefix = list.clone(d.prefix)
+    var suffix = list.clone(d.suffix)
+    var code_size = d.code_size
+    var table_size = d.table_size
+    var previous = d.previous
+    var produced = d.produced
+    var finished = d.finished
+    var accumulator = d.bits
+    var held = d.bit_count
+    var at = d.at
+    let base = produced
+    // One code expands to at most 4096 indices, so a feed of n bytes yields no more
+    // than the codes those bytes can hold.
+    let reachable = ((held + 8 * bytes.len(raw)) / (minimum + 1) + 1) * 4096
+    let room = if reachable < d.expected - produced
+        reachable
+    else
+        d.expected - produced
+    var out = bytes.zeros(room)
+    let incoming = bytes.to_byte_list(raw)
+    var pos = 0
+    while pos < list.len(incoming) and produced < d.expected and not finished
+        let byte = list.get(incoming, pos) as Int
+        accumulator = accumulator | (byte << held)
+        held = held + 8
+        pos = pos + 1
+        at = at + 1
+        while held >= code_size and produced < d.expected and not finished
+            let code = accumulator & ((1 << code_size) - 1)
+            accumulator = accumulator >> code_size
+            held = held - code_size
+            if code == clear
+                table_size = clear + 2
+                prefix = list.zeros(clear + 2)
+                suffix = list.zeros(clear + 2)
+                code_size = minimum + 1
+                previous = 0 - 1
+            elif code == end
+                finished = true
+            else
+                var length = 1
+                var first = 0
+                var from = 0 - 1
+                if previous < 0
+                    if code >= clear
+                        return Err(GifLzwBadCode(at, code))
+                    first = code
+                elif code < table_size
+                    length = entry_length(prefix, code, clear)
+                    first = first_byte(prefix, code, clear)
+                elif code == table_size
+                    length = entry_length(prefix, previous, clear) + 1
+                    first = first_byte(prefix, previous, clear)
+                    from = previous
+                else
+                    return Err(GifLzwBadCode(at, code))
+                if produced + length > d.expected
+                    return Err(GifLzwOverrun(at, produced, d.expected))
+                if from >= 0
+                    write_entry(prefix, suffix, from, var out,
+                                produced - base + length - 2, clear)
+                    bytes.set_u8(out, produced - base + length - 1, first)
+                else
+                    write_entry(prefix, suffix, code, var out,
+                                produced - base + length - 1, clear)
+                produced = produced + length
+                if previous >= 0
+                    list.push(prefix, previous)
+                    list.push(suffix, first)
+                    table_size = table_size + 1
+                    if table_size == (1 << code_size) and code_size < GIF_LZW_MAX_CODE_SIZE
+                        code_size = code_size + 1
+                previous = code
+    let state = GifLzwDecoder { minimum_code_size: minimum, code_size: code_size,
+                                table_size: table_size, produced: produced,
+                                expected: d.expected, finished: finished,
+                                bits: accumulator, bit_count: held, at: at,
+                                previous: previous, prefix: prefix, suffix: suffix }
+    let pixels = bytes.slice(out, 0, produced - base)
+    Ok((state, pixels))
 
 // Bytes fed in, and the pixels they completed out.
 //
@@ -146,7 +301,7 @@ pub fn end_code(minimum_code_size: Int) -> Int []
 //                 Err(e)   => println(e.message())
 // ```
 pub fn feed(d: GifLzwDecoder, bytes: Bytes) -> Result<(GifLzwDecoder, Bytes), GifFault> []
-    todo("gif-nv.giflzw.feed")
+    pump(d, bytes)
 
 // Whether the end code has arrived and the frame is complete.
 //
@@ -159,7 +314,7 @@ pub fn feed(d: GifLzwDecoder, bytes: Bytes) -> Result<(GifLzwDecoder, Bytes), Gi
 //         Err(e) => println(e.message())
 // ```
 pub fn is_finished(d: GifLzwDecoder) -> Bool []
-    todo("gif-nv.giflzw.is_finished")
+    d.finished
 
 // How many pixels the decoder still owes.
 //
@@ -177,7 +332,18 @@ pub fn is_finished(d: GifLzwDecoder) -> Bool []
 //         Err(e) => println(e.message())
 // ```
 pub fn pixels_remaining(d: GifLzwDecoder) -> Int []
-    todo("gif-nv.giflzw.pixels_remaining")
+    d.expected - d.produced
+
+// One whole stream decoded in one call, which is `decode_all` without
+// a parameter named `bytes` shadowing the module of the same name.
+fn decode_from(minimum_code_size: Int, raw: Bytes, pixel_count: Int) -> Result<Bytes, GifFault>
+    let d = decoder(minimum_code_size, pixel_count)!
+    let step = pump(d, raw)!
+    let state = step.0
+    let pixels = step.1
+    if bytes.len(pixels) < pixel_count
+        return Err(GifLzwUnderrun(state.at, bytes.len(pixels), pixel_count))
+    Ok(pixels)
 
 // A whole frame's compressed bytes decoded at once.
 //
@@ -195,7 +361,7 @@ pub fn pixels_remaining(d: GifLzwDecoder) -> Int []
 // ```
 pub fn decode_all(minimum_code_size: Int, bytes: Bytes,
                   pixel_count: Int) -> Result<Bytes, GifFault> []
-    todo("gif-nv.giflzw.decode_all")
+    decode_from(minimum_code_size, bytes, pixel_count)
 
 // An encoder for a palette of this size.
 //
@@ -211,7 +377,75 @@ pub fn decode_all(minimum_code_size: Int, bytes: Bytes,
 //         Err(x) => println(x.message())
 // ```
 pub fn encoder(palette_size: Int) -> Result<GifLzwEncoder, GifFault> []
-    todo("gif-nv.giflzw.encoder")
+    let minimum = minimum_code_size_for(palette_size)
+    if minimum > 8
+        return Err(GifBadCodeSize(0, minimum))
+    Ok(GifLzwEncoder { minimum_code_size: minimum, code_size: minimum + 1,
+                       table_size: (1 << minimum) + 2, consumed: 0 })
+
+// Codes and their widths packed into bytes, least significant bit
+// first, which is the order that makes GIF's LZW the mirror image of
+// TIFF's.  A code that does not end on a byte boundary is finished off
+// with zero bits.
+fn pack(codes: [Int], sizes: [Int]) -> Bytes
+    var out: [Int] = []
+    var accumulator = 0
+    var held = 0
+    for i in 0..list.len(codes)
+        accumulator = accumulator | (list.get(codes, i) << held)
+        held = held + list.get(sizes, i)
+        while held >= 8
+            list.push(out, accumulator & 255)
+            accumulator = accumulator >> 8
+            held = held - 8
+    if held > 0
+        list.push(out, accumulator & 255)
+    bytes.from_byte_list(out)
+
+// One frame's indices compressed, clear code first and end code last.
+//
+// The dictionary holds the code every `(code, byte)` pair was given,
+// keyed by `code * 256 + byte` — one multiplication rather than a
+// tuple, because a map's key has to be something it can hash.
+fn encode_indices(minimum_code_size: Int, pixels: Bytes) -> Result<Bytes, GifFault>
+    let clear = clear_code(minimum_code_size)
+    let end = end_code(minimum_code_size)
+    var codes: [Int] = []
+    var sizes: [Int] = []
+    var code_size = minimum_code_size + 1
+    var next_code = clear + 2
+    var dictionary: HashMap<Int, Int> = HashMap.new()
+    list.push(codes, clear)
+    list.push(sizes, code_size)
+    let raw = bytes.to_byte_list(pixels)
+    if list.len(raw) > 0
+        var current = list.get(raw, 0) as Int
+        for i in 1..list.len(raw)
+            let following = list.get(raw, i) as Int
+            let key = current * 256 + following
+            match HashMap.get(dictionary, key)
+                Some(code) =>
+                    current = code
+                None       =>
+                    list.push(codes, current)
+                    list.push(sizes, code_size)
+                    if next_code < (1 << GIF_LZW_MAX_CODE_SIZE)
+                        HashMap.set(dictionary, key, next_code)
+                        next_code = next_code + 1
+                        if next_code > (1 << code_size) and code_size < GIF_LZW_MAX_CODE_SIZE
+                            code_size = code_size + 1
+                    else
+                        list.push(codes, clear)
+                        list.push(sizes, code_size)
+                        dictionary = HashMap.new()
+                        next_code = clear + 2
+                        code_size = minimum_code_size + 1
+                    current = following
+        list.push(codes, current)
+        list.push(sizes, code_size)
+    list.push(codes, end)
+    list.push(sizes, code_size)
+    Ok(pack(codes, sizes))
 
 // Indices in, compressed bytes out, with the clear code already
 // written.
@@ -229,7 +463,7 @@ pub fn encoder(palette_size: Int) -> Result<GifLzwEncoder, GifFault> []
 //                 Err(x)    => println(x.message())
 // ```
 pub fn encode_all(e: GifLzwEncoder, indices: Bytes) -> Result<Bytes, GifFault> []
-    todo("gif-nv.giflzw.encode_all")
+    encode_indices(e.minimum_code_size, indices)
 
 // The minimum code size a palette of this many colours needs: the bits
 // the largest index takes, floored at 2.
@@ -242,7 +476,38 @@ pub fn encode_all(e: GifLzwEncoder, indices: Bytes) -> Result<Bytes, GifFault> [
 //     println("${giflzw.minimum_code_size_for(256)}")   // 8
 // ```
 pub fn minimum_code_size_for(palette_size: Int) -> Int []
-    todo("gif-nv.giflzw.minimum_code_size_for")
+    var width = 1
+    var capacity = 2
+    while capacity < palette_size
+        capacity = capacity * 2
+        width = width + 1
+    if width < 2
+        return 2
+    width
+
+// The sub-block framing of one compressed run: a length byte of 1 to
+// 255, that many bytes, repeating, then a zero.  The last block is
+// whatever is left over, which is why the count is rounded up.
+fn sub_blocks_of(raw: Bytes) -> Bytes
+    let total = bytes.len(raw)
+    let blocks = (total + 254) / 255
+    var out = bytes.zeros(total + blocks + 1)
+    var at = 0
+    var source = 0
+    var i = 0
+    while i < blocks
+        let take = if total - source > 255
+            255
+        else
+            total - source
+        bytes.set_u8(out, at, take)
+        at = at + 1
+        bytes.copy_into(out, at, raw, source, take)
+        at = at + take
+        source = source + take
+        i = i + 1
+    bytes.set_u8(out, at, 0)
+    out
 
 // Bytes cut into the sub-blocks the format stores them in: a length
 // byte of 1 to 255, then that many bytes, repeating, then a zero.
@@ -259,4 +524,4 @@ pub fn minimum_code_size_for(palette_size: Int) -> Int []
 //     println("${bytes.len(giflzw.to_sub_blocks(bytes.from_byte_list([1, 2, 3])))}")   // 5
 // ```
 pub fn to_sub_blocks(bytes: Bytes) -> Bytes []
-    todo("gif-nv.giflzw.to_sub_blocks")
+    sub_blocks_of(bytes)

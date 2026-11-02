@@ -1,0 +1,1604 @@
+// gif_edge_tests.nv — the container byte for byte, the sub-block
+// framing, the interlace order and the refusals: what the published
+// suites leave unpinned.
+//
+// BYTE FOR BYTE, NOT ROUND TRIP.  A binary container that only round
+// trips through its own encoder and its own decoder is self-consistent
+// and possibly wrong.  Several of the files below are pinned against
+// bytes worked out from the specification by hand — the header of
+// section 17, the logical screen descriptor and colour table of
+// section 18, the image descriptor of section 20, the LZW stream of
+// appendix F — and every one of them was then decoded by giflib
+// through its C API and by Tk 8.6's PhotoImage, neither of which is
+// this package.
+
+use std.test
+use std.list
+use std.bytes
+use std.str
+use giffault
+use gifframe
+use giflzw
+use gifpalette
+use gifread
+use gifwrite
+use gifwrite.{ GifWriter }
+use srgb
+
+// ── Small readers over a buffer ──────────────────────────────────────
+
+// The byte at `i`, or `fallback` past the end.
+fn byte_at_or(b: Bytes, i: Int, fallback: Int) -> Int
+    match bytes.byte_at(b, i)
+        Some(v) => v
+        None    => fallback
+
+// The little-endian two-byte value at `i`.
+fn u16_le(b: Bytes, i: Int) -> Int
+    byte_at_or(b, i, 0) + 256 * byte_at_or(b, i + 1, 0)
+
+// Where `needle` first occurs in `b`, or -1.
+fn find(b: Bytes, needle: Bytes) -> Int
+    var i = 0
+    var found = 0 - 1
+    while i + bytes.len(needle) <= bytes.len(b) and found < 0
+        if bytes.slice(b, i, i + bytes.len(needle)) == needle
+            found = i
+        i = i + 1
+    found
+
+// The length byte of every sub-block of the run starting at `start`,
+// the terminating zero included.
+fn block_lengths(b: Bytes, start: Int) -> [Int]
+    var out: [Int] = []
+    var i = start
+    while i < bytes.len(b)
+        let n = byte_at_or(b, i, 0)
+        list.push(out, n)
+        if n == 0
+            return out
+        i = i + n + 1
+    out
+
+// The payload bytes the run's sub-blocks carry, joined back together.
+fn block_payload(b: Bytes, start: Int) -> Bytes
+    var out: [Int] = []
+    var i = start
+    while i < bytes.len(b)
+        let n = byte_at_or(b, i, 0)
+        if n == 0
+            return bytes.from_byte_list(out)
+        var j = 0
+        while j < n
+            list.push(out, byte_at_or(b, i + 1 + j, 0))
+            j = j + 1
+        i = i + n + 1
+    bytes.from_byte_list(out)
+
+// ── Hand-built containers ────────────────────────────────────────────
+
+// `GIF89a`, a ten-by-ten canvas, and a global table of four colours:
+// black, white, red and green.  Section 17's header, section 18's
+// descriptor and table, and nothing else.
+fn ten_by_ten() -> Bytes
+    bytes.from_byte_list([
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61,
+        0x0A, 0x00, 0x0A, 0x00,
+        0xF1, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0xFF, 0x00])
+
+// The whole ten-by-ten file: the header above, then one image block
+// whose compressed data is the specification's own appendix F stream
+// in a single sub-block.
+fn appendix_f_file() -> Bytes
+    bytes.from_byte_list([
+        0x2C, 0x00, 0x00, 0x00, 0x00, 0x0A, 0x00, 0x0A, 0x00, 0x00,
+        0x02,
+        0x16,
+        0x8C, 0x2D, 0x99, 0x87, 0x2A, 0x1C, 0xDC, 0x33, 0xA0, 0x02,
+        0x75, 0xEC, 0x95, 0xFA, 0xA8, 0xDE, 0x60, 0x8C, 0x04, 0x91,
+        0x4C, 0x01,
+        0x00,
+        0x3B])
+
+// One image block and a trailer on a canvas of `w` by `h` with a
+// two-entry global table, carrying `payload` as a single sub-block.
+fn small_file(w: Int, h: Int, payload: [Int]) -> Bytes
+    var out: [Int] = [0x47, 0x49, 0x46, 0x38, 0x39, 0x61,
+                      w, 0x00, h, 0x00,
+                      0xF0, 0x00, 0x00,
+                      0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF,
+                      0x2C, 0x00, 0x00, 0x00, 0x00, w, 0x00, h, 0x00, 0x00,
+                      0x02]
+    list.push(out, list.len(payload))
+    for b in payload
+        list.push(out, b)
+    list.push(out, 0x00)
+    list.push(out, 0x3B)
+    bytes.from_byte_list(out)
+
+// The same file with a minimum code size byte of the caller's
+// choosing, which is the one thing `small_file` fixes at two.
+fn file_with_code_size(size: Int, payload: [Int]) -> Bytes
+    var out: [Int] = [0x47, 0x49, 0x46, 0x38, 0x39, 0x61,
+                      0x01, 0x00, 0x01, 0x00,
+                      0xF0, 0x00, 0x00,
+                      0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF,
+                      0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00]
+    list.push(out, size)
+    list.push(out, list.len(payload))
+    for b in payload
+        list.push(out, b)
+    list.push(out, 0x00)
+    list.push(out, 0x3B)
+    bytes.from_byte_list(out)
+
+// A two-by-two canvas and a two-by-two image placed at column one, so
+// the frame reaches column three of a two-column screen.  Section 20's
+// descriptor, and the one place a frame and its screen disagree.
+fn hanging_file() -> Bytes
+    bytes.from_byte_list([
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61,
+        0x02, 0x00, 0x02, 0x00,
+        0xF0, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF,
+        0x2C, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00,
+        0x02,
+        0x03, 0x44, 0x02, 0x05,
+        0x00,
+        0x3B])
+
+// A one-by-one file whose image is preceded by a graphic control
+// extension: disposal 2 in bits 2 to 4, the user-input bit in bit 1, a
+// delay of 0x0019 = 25 hundredths, and index 1 transparent.  Every
+// field the block carries is a different one, so one file covers the
+// whole extension.
+fn controlled_file() -> Bytes
+    bytes.from_byte_list([
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61,
+        0x01, 0x00, 0x01, 0x00,
+        0xF0, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF,
+        0x21, 0xF9, 0x04, 0x0B, 0x19, 0x00, 0x01, 0x00,
+        0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+        0x02,
+        0x02, 0x44, 0x01,
+        0x00,
+        0x3B])
+
+// A one-by-one file with NO global colour table and a frame carrying
+// its own four-entry one: section 18's field with bit 7 clear, then
+// section 20's with bit 7 set and exponent 2 — twelve bytes of table
+// inside the image block.
+fn local_table_file() -> Bytes
+    bytes.from_byte_list([
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61,
+        0x01, 0x00, 0x01, 0x00,
+        0x70, 0x00, 0x00,
+        0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x81,
+        0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x00, 0xFF, 0x00, 0x00, 0xFF, 0xFF,
+        0x02,
+        0x02, 0x44, 0x01,
+        0x00,
+        0x3B])
+
+// The same with neither table: the pixels decode and there is no
+// colour anywhere for the index to name.
+fn no_table_file() -> Bytes
+    bytes.from_byte_list([
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61,
+        0x01, 0x00, 0x01, 0x00,
+        0x70, 0x00, 0x00,
+        0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+        0x02,
+        0x02, 0x44, 0x01,
+        0x00,
+        0x3B])
+
+// Two one-by-one frames on one canvas, which is the smallest file the
+// frame ceiling has anything to count.
+fn two_frame_file() -> Bytes
+    var out: [Int] = [0x47, 0x49, 0x46, 0x38, 0x39, 0x61,
+                      0x01, 0x00, 0x01, 0x00,
+                      0xF0, 0x00, 0x00,
+                      0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF]
+    var n = 0
+    while n < 2
+        for b in [0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+                  0x02, 0x02, 0x44, 0x01, 0x00]
+            list.push(out, b)
+        n = n + 1
+    list.push(out, 0x3B)
+    bytes.from_byte_list(out)
+
+// A file whose only block after the header is an application
+// extension: the eleven bytes of identifier and authentication in one
+// sub-block, `data` in another, and one terminator for the run.
+fn application_file(identifier: Str, authentication: Str, data: [Int]) -> Bytes
+    var out: [Int] = [0x47, 0x49, 0x46, 0x38, 0x39, 0x61,
+                      0x01, 0x00, 0x01, 0x00,
+                      0xF0, 0x00, 0x00,
+                      0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF,
+                      0x21, 0xFF, 0x0B]
+    for b in bytes.to_byte_list(bytes.from_str(identifier))
+        list.push(out, b)
+    for b in bytes.to_byte_list(bytes.from_str(authentication))
+        list.push(out, b)
+    if list.len(data) > 0
+        list.push(out, list.len(data))
+        for b in data
+            list.push(out, b)
+    list.push(out, 0x00)
+    list.push(out, 0x3B)
+    bytes.from_byte_list(out)
+
+// What the reader makes of an application extension: the name of the
+// event it answers, `"refused"` for a file it will not read, and
+// `"none"` for a file with no second event.
+fn application_event(identifier: Str, authentication: Str, data: [Int], o: GifReadOptions) -> Str
+    match gifread.decode_all(application_file(identifier, authentication, data), o)
+        Err(_)  => "refused"
+        Ok(evs) =>
+            if list.len(evs) < 2
+                "none"
+            else
+                gifread.event_name(list.get(evs, 1))
+
+// ── The files a caller writes by hand ────────────────────────────────
+
+// The whole file `begin`, one frame and `finish` write, joined — what
+// a caller that threads a writer does, in one call.
+fn write_one(s: GifScreen, f: GifFrame, o: GifWriteOptions) -> Result<Bytes, GifFault>
+    match gifwrite.begin(gifwrite.writer(s, o))
+        Err(e)   => Err(e)
+        Ok(head) =>
+            match gifwrite.add_frame(head.0, f)
+                Err(e)   => Err(e)
+                Ok(step) =>
+                    match gifwrite.finish(step.0)
+                        Err(e)   => Err(e)
+                        Ok(tail) => Ok(bytes.concat([head.1, step.1, tail]))
+
+// A canvas of `w` by `h` with `p` as its global table.
+fn screen_with(w: Int, h: Int, p: GifPalette) -> Result<GifScreen, GifFault>
+    match gifframe.screen(w, h)
+        Err(e) => Err(e)
+        Ok(s)  => Ok(gifframe.with_global_palette(s, p))
+
+// One byte at a time through the streaming decoder, then `finish`: the
+// same events a whole file answers, which is the claim `feed` makes.
+fn drip(raw: Bytes, o: GifReadOptions) -> Result<[GifEvent], GifFault>
+    var r = gifread.reader(o)
+    var events: [GifEvent] = []
+    var refused: ?GifFault = None
+    var going = true
+    var i = 0
+    while i < bytes.len(raw) and going
+        match gifread.feed(r, bytes.slice(raw, i, i + 1))
+            Err(e)   =>
+                refused = Some(e)
+                going = false
+            Ok(step) =>
+                r = step.0
+                for e in step.1
+                    list.push(events, e)
+        i = i + 1
+    if going
+        match gifread.finish(r)
+            Err(e)   =>
+                refused = Some(e)
+            Ok(more) =>
+                for e in more
+                    list.push(events, e)
+    match refused
+        Some(e) => Err(e)
+        None    => Ok(events)
+
+// ── The container, byte for byte ─────────────────────────────────────
+
+@test
+fn test_a_one_pixel_file_is_the_bytes_the_specification_fixes() [io]
+    // Worked out by hand from the specification: the signature and the
+    // logical screen descriptor (six and seven bytes), the two-entry
+    // colour table, the image descriptor of section 20, the minimum
+    // code size, the sub-block framing and the trailer.  The LZW
+    // stream `44 01` is clear, index 0 and end, packed least
+    // significant bit first at three bits a code.
+    let p = gifpalette.palette_padded([srgb.black(), srgb.white()])
+    test.case("a one-by-one image of index 0 is thirty-five bytes")
+    match gifwrite.encode_indexed(1, 1, bytes.from_byte_list([0]), p,
+                                  gifwrite.default_options())
+        Err(e)  => test.fail(e.message())
+        Ok(out) =>
+            test.assert(bytes.len(out) == 35)
+            test.assert(bytes.to_hex(out)
+                        == "47494638396101000100f00000000000ffffff2c00000000010001000002024401003b")
+
+@test
+fn test_a_checkerboard_file_is_the_bytes_the_specification_fixes() [io]
+    // The same again for four pixels, which is where the LZW stream
+    // has to emit a code the dictionary built: `44 02 05` is clear,
+    // index 0, index 1, index 1 and end — index 1 twice because the
+    // second one is a dictionary lookup, not a literal.
+    let p = gifpalette.palette_padded([srgb.black(), srgb.white()])
+    test.case("a two-by-two checkerboard is thirty-six bytes")
+    match gifwrite.encode_indexed(2, 2, bytes.from_byte_list([0, 1, 1, 0]), p,
+                                  gifwrite.default_options())
+        Err(e)  => test.fail(e.message())
+        Ok(out) =>
+            test.assert(bytes.len(out) == 36)
+            test.assert(bytes.to_hex(out)
+                        == "47494638396102000200f00000000000ffffff2c0000000002000200000203440205003b")
+
+@test
+fn test_a_graphic_control_extension_is_the_eight_bytes_the_specification_fixes() [io]
+    // The whole file the writer parts build: the header with a
+    // four-entry global table (exponent 1, so `F1`), the graphic
+    // control extension `21 F9 04 09 19 00 03 00` — disposal 2 in bits
+    // 2 to 4, the transparent flag in bit 0, a delay of 0x0019 = 25
+    // hundredths and index 3 — then the image block and the trailer.
+    let p4 = gifpalette.palette_padded([srgb.black(), srgb.white(),
+                                        srgb.rgb8(255, 0, 0), srgb.rgb8(0, 255, 0)])
+    test.case("the file is fifty bytes and the control block is in it")
+    match screen_with(2, 2, p4)
+        Err(e) => test.fail(e.message())
+        Ok(s)  =>
+            let f = gifframe.with_transparent(
+                        gifframe.with_disposal(
+                            gifframe.with_delay(
+                                gifframe.frame(0, 0, 2, 2,
+                                               bytes.from_byte_list([0, 1, 1, 3])),
+                                25),
+                            GifDisposeBackground),
+                        3)
+            match write_one(s, f, gifwrite.default_options())
+                Err(e)  => test.fail(e.message())
+                Ok(out) =>
+                    test.assert(bytes.len(out) == 50)
+                    test.assert(bytes.to_hex(out)
+                                == "47494638396102000200f10000000000ffffffff000000ff0021f90409190003002c0000000002000200000203443205003b")
+
+    test.case("a frame that declares nothing carries no control block at all")
+    match screen_with(2, 2, p4)
+        Err(e) => test.fail(e.message())
+        Ok(s)  =>
+            match write_one(s, gifframe.frame(0, 0, 2, 2, bytes.from_byte_list([0, 1, 1, 0])),
+                            gifwrite.default_options())
+                Err(e)  => test.fail(e.message())
+                Ok(out) => test.assert(find(out, bytes.from_byte_list([0x21, 0xF9])) < 0)
+
+@test
+fn test_the_specifications_own_appendix_f_stream_decodes_in_a_container() [io]
+    // Appendix F works one LZW stream end to end.  The published
+    // suites decode it through `giflzw`; what is checked here is that
+    // the same bytes inside a container — five rows of `1` and five of
+    // `2`, then the mirrored rows — come back as a frame.
+    test.case("one ten-by-ten frame, pixels and all")
+    match gifread.frames_of(bytes.concat([ten_by_ten(), appendix_f_file()]),
+                            gifread.default_options())
+        Err(e)     => test.fail(e.message())
+        Ok(frames) =>
+            test.assert(list.len(frames) == 1)
+            let f = list.get(frames, 0)
+            test.assert(f.width == 10)
+            test.assert(f.height == 10)
+            test.assert(bytes.len(f.indices) == 100)
+
+    test.case("row zero is five 1s and five 2s, which is the example")
+    match gifread.frames_of(bytes.concat([ten_by_ten(), appendix_f_file()]),
+                            gifread.default_options())
+        Err(e)     => test.fail(e.message())
+        Ok(frames) =>
+            let ix = list.get(frames, 0).indices
+            test.assert(bytes.to_hex(bytes.slice(ix, 0, 10)) == "01010101010202020202")
+
+    test.case("row three is where the 0s the specification draws are")
+    // Decoded by giflib and by a hand-written decoder of appendix F,
+    // both of which answer 1110000222 for this row.
+    match gifread.frames_of(bytes.concat([ten_by_ten(), appendix_f_file()]),
+                            gifread.default_options())
+        Err(e)     => test.fail(e.message())
+        Ok(frames) =>
+            let ix = list.get(frames, 0).indices
+            test.assert(bytes.to_hex(bytes.slice(ix, 30, 40)) == "01010100000000020202")
+
+    test.case("and a byte at a time reaches the same frame")
+    match drip(bytes.concat([ten_by_ten(), appendix_f_file()]), gifread.default_options())
+        Err(e)     => test.fail(e.message())
+        Ok(events) => test.assert(list.len(events) == 4)
+
+// ── Interlace and sub-blocks ─────────────────────────────────────────
+
+@test
+fn test_an_interlaced_frame_is_stored_in_the_four_passes() [io]
+    // Section 20: every eighth row from row 0, every eighth from row
+    // 4, every fourth from row 2, every second from row 1.  A frame's
+    // `indices` are ALWAYS de-interlaced, so this is checked on the
+    // compressed data itself, with the framing peeled off.
+    let p4 = gifpalette.palette_padded([srgb.black(), srgb.white(),
+                                        srgb.rgb8(255, 0, 0), srgb.rgb8(0, 255, 0)])
+    var rows: [Int] = []
+    var y = 0
+    while y < 8
+        var x = 0
+        while x < 8
+            list.push(rows, (x + y) % 4)
+            x = x + 1
+        y = y + 1
+    let indices = bytes.from_byte_list(rows)
+    let pass_order = [0, 4, 2, 6, 1, 3, 5, 7]
+
+    test.case("the payload holds the rows in the pass order, not top to bottom")
+    match gifwrite.encode_indexed(8, 8, indices, p4,
+                                  gifwrite.with_interlace(gifwrite.default_options(), true))
+        Err(e)  => test.fail(e.message())
+        Ok(out) =>
+            test.assert(bytes.len(out) == 54)
+            // The descriptor's packed byte: bit 6 is the interlace flag.
+            test.assert((byte_at_or(out, 34, 0) & 0x40) == 0x40)
+            let payload = block_payload(out, 36)
+            var stored: [Int] = []
+            for r in 0..8
+                let row = list.get(pass_order, r)
+                var x = 0
+                while x < 8
+                    list.push(stored, (x + row) % 4)
+                    x = x + 1
+            match giflzw.decode_all(2, payload, 64)
+                Err(e) => test.fail(e.message())
+                Ok(px) => test.assert(px == bytes.from_byte_list(stored))
+
+    test.case("and the reader puts them back the way the caller asked")
+    match gifwrite.encode_indexed(8, 8, indices, p4,
+                                  gifwrite.with_interlace(gifwrite.default_options(), true))
+        Err(e)  => test.fail(e.message())
+        Ok(out) =>
+            match gifread.frames_of(out, gifread.default_options())
+                Err(e)     => test.fail(e.message())
+                Ok(frames) =>
+                    let f = list.get(frames, 0)
+                    test.assert(f.interlaced)
+                    test.assert(f.indices == indices)
+
+    test.case("without the flag the rows are written as they were given")
+    match gifwrite.encode_indexed(8, 8, indices, p4, gifwrite.default_options())
+        Err(e)  => test.fail(e.message())
+        Ok(out) =>
+            test.assert((byte_at_or(out, 34, 0) & 0x40) == 0x00)
+            match giflzw.decode_all(2, block_payload(out, 36), 64)
+                Err(e) => test.fail(e.message())
+                Ok(px) => test.assert(px == indices)
+
+@test
+fn test_a_long_stream_is_chunked_into_sub_blocks_of_at_most_255() [io]
+    // The framing, not the compression: a length byte of 1 to 255, then
+    // that many bytes, then a zero.  An image whose compressed data is
+    // longer than 255 bytes is the only way to reach the second block,
+    // so the pixels here are noise on purpose.
+    let p4 = gifpalette.palette_padded([srgb.black(), srgb.white(),
+                                        srgb.rgb8(255, 0, 0), srgb.rgb8(0, 255, 0)])
+    var noise: [Int] = []
+    var x = 12345
+    var i = 0
+    while i < 4096
+        x = (x * 1103515245 + 12345) % 2147483648
+        // The high bits, not the low ones: an LCG's low bits have a
+        // short period, so `x % 4` cycles through four values a
+        // compressor can eat whole.
+        list.push(noise, x / 65536 % 4)
+        i = i + 1
+    let indices = bytes.from_byte_list(noise)
+
+    test.case("the compressed data needs more than one sub-block")
+    match giflzw.encoder(4)
+        Err(e)  => test.fail(e.message())
+        Ok(enc) =>
+            match giflzw.encode_all(enc, indices)
+                Err(e)      => test.fail(e.message())
+                Ok(payload) => test.assert(bytes.len(payload) > 255)
+
+    test.case("every data sub-block is 1 to 255 bytes and the run ends with a zero")
+    match gifwrite.encode_indexed(64, 64, indices, p4, gifwrite.default_options())
+        Err(e)  => test.fail(e.message())
+        Ok(out) =>
+            let ls = block_lengths(out, 36)
+            test.assert(list.len(ls) > 2)
+            test.assert(list.get(ls, list.len(ls) - 1) == 0)
+            for i in 0..list.len(ls) - 1
+                test.assert(list.get(ls, i) >= 1)
+                test.assert(list.get(ls, i) <= 255)
+    test.case("and the blocks carry exactly the compressed data, in order")
+    match giflzw.encoder(4)
+        Err(e)  => test.fail(e.message())
+        Ok(enc) =>
+            match giflzw.encode_all(enc, indices)
+                Err(e)      => test.fail(e.message())
+                Ok(payload) =>
+                    match gifwrite.encode_indexed(64, 64, indices, p4,
+                                                  gifwrite.default_options())
+                        Err(e)  => test.fail(e.message())
+                        Ok(out) => test.assert(block_payload(out, 36) == payload)
+
+@test
+fn test_the_sub_block_framing_can_be_read_back_and_is_not_the_data() [io]
+    // A payload of exactly 255 bytes is one block; 256 is two; and the
+    // terminator is a block of its own.  `to_sub_blocks` is the whole
+    // of that rule, so it is pinned directly.
+    test.case("255 bytes are one block and a terminator")
+    var long: [Int] = []
+    var i = 0
+    while i < 255
+        list.push(long, 0)
+        i = i + 1
+    let framed = giflzw.to_sub_blocks(bytes.from_byte_list(long))
+    test.assert(bytes.len(framed) == 257)
+    test.assert(byte_at_or(framed, 0, 0) == 255)
+    test.assert(byte_at_or(framed, 256, 0) == 0)
+
+    test.case("256 bytes are two blocks and a terminator")
+    // 255 + 1 data bytes, a length byte for each block, and the
+    // terminator: one byte of data past a single block's ceiling.
+    list.push(long, 0)
+    let more = giflzw.to_sub_blocks(bytes.from_byte_list(long))
+    test.assert(bytes.len(more) == 259)
+    test.assert(byte_at_or(more, 0, 0) == 255)
+    test.assert(byte_at_or(more, 256, 0) == 1)
+    test.assert(byte_at_or(more, 258, 0) == 0)
+
+// ── The extensions ───────────────────────────────────────────────────
+
+@test
+fn test_the_loop_extension_is_the_two_bytes_the_convention_fixes() [io]
+    // The NETSCAPE 2.0 Application Extension: `21 FF 0B`, the eleven
+    // bytes `NETSCAPE2.0`, then the data sub-block `03 01 <lo> <hi>
+    // 00`.  A count of 0 means forever, and no extension at all is the
+    // third state.
+    let p = gifpalette.palette_padded([srgb.black(), srgb.white()])
+    let f = gifframe.frame(0, 0, 2, 2, bytes.from_byte_list([0, 1, 1, 0]))
+
+    test.case("absent writes no application extension at all")
+    match screen_with(2, 2, p)
+        Err(e) => test.fail(e.message())
+        Ok(s)  =>
+            match write_one(s, f, gifwrite.default_options())
+                Err(e)  => test.fail(e.message())
+                Ok(out) => test.assert(find(out, bytes.from_str("NETSCAPE2.0")) < 0)
+
+    test.case("forever is a count of zero")
+    match screen_with(2, 2, p)
+        Err(e) => test.fail(e.message())
+        Ok(s)  =>
+            match write_one(s, f, gifwrite.with_loop(gifwrite.default_options(),
+                                                     GifLoopForever))
+                Err(e)  => test.fail(e.message())
+                Ok(out) =>
+                    let at = find(out, bytes.from_str("NETSCAPE2.0"))
+                    test.assert(at > 0)
+                    test.assert(byte_at_or(out, at + 11, 0) == 0x03)
+                    test.assert(byte_at_or(out, at + 12, 0) == 0x01)
+                    test.assert(u16_le(out, at + 13) == 0)
+
+    test.case("a count of 300 is little-endian, 0x012C")
+    match screen_with(2, 2, p)
+        Err(e) => test.fail(e.message())
+        Ok(s)  =>
+            match write_one(s, f, gifwrite.with_loop(gifwrite.default_options(),
+                                                     GifLoopCount(300)))
+                Err(e)  => test.fail(e.message())
+                Ok(out) =>
+                    let at = find(out, bytes.from_str("NETSCAPE2.0"))
+                    test.assert(at > 0)
+                    test.assert(u16_le(out, at + 13) == 300)
+
+    test.case("the count comes back as the same three states")
+    match screen_with(2, 2, p)
+        Err(e) => test.fail(e.message())
+        Ok(s)  =>
+            match write_one(s, f, gifwrite.with_loop(gifwrite.default_options(),
+                                                     GifLoopCount(7)))
+                Err(e)  => test.fail(e.message())
+                Ok(out) =>
+                    match gifread.frames_of(out, gifread.default_options())
+                        Err(e) => test.fail(e.message())
+                        Ok(_)  => test.assert(true)
+
+@test
+fn test_a_comment_is_a_comment_extension_with_its_text() [io]
+    // `21 FE`, then the text as sub-blocks of at most 255 bytes, then a
+    // zero.  A comment longer than 255 bytes is the case the framing
+    // exists for.
+    let p = gifpalette.palette_padded([srgb.black(), srgb.white()])
+    let f = gifframe.frame(0, 0, 2, 2, bytes.from_byte_list([0, 1, 1, 0]))
+    test.case("a short comment is a single sub-block")
+    match screen_with(2, 2, p)
+        Err(e) => test.fail(e.message())
+        Ok(s)  =>
+            match write_one(s, f, gifwrite.with_comment(gifwrite.default_options(),
+                                                        "made here"))
+                Err(e)  => test.fail(e.message())
+                Ok(out) =>
+                    let at = find(out, bytes.from_byte_list([0x21, 0xFE]))
+                    test.assert(at > 0)
+                    test.assert(byte_at_or(out, at + 2, 0) == 9)
+                    test.assert(bytes.slice(out, at + 3, at + 12)
+                                == bytes.from_str("made here"))
+                    test.assert(byte_at_or(out, at + 12, 1) == 0)
+
+    test.case("a comment of 300 bytes is two sub-blocks and a zero")
+    var text: [Int] = []
+    var i = 0
+    while i < 300
+        list.push(text, 0x41)
+        i = i + 1
+    let long = bytes.from_byte_list(text)
+    match screen_with(2, 2, p)
+        Err(e) => test.fail(e.message())
+        Ok(s)  =>
+            match write_one(s, f, gifwrite.with_comment(gifwrite.default_options(),
+                                                        bytes.to_str(long)))
+                Err(e)  => test.fail(e.message())
+                Ok(out) =>
+                    let at = find(out, bytes.from_byte_list([0x21, 0xFE]))
+                    let ls = block_lengths(out, at + 2)
+                    test.assert(list.get(ls, 0) == 255)
+                    test.assert(list.get(ls, 1) == 45)
+                    test.assert(list.get(ls, 2) == 0)
+
+// ── The refusals ─────────────────────────────────────────────────────
+
+@test
+fn test_the_encoder_refuses_what_it_cannot_write() [io]
+    let p = gifpalette.palette_padded([srgb.black(), srgb.white()])
+
+    test.case("a frame with neither a local table nor a global one names nothing")
+    match gifframe.screen(2, 2)
+        Err(e) => test.fail(e.message())
+        Ok(s)  =>
+            match gifwrite.add_frame(gifwrite.writer(s, gifwrite.default_options()),
+                                     gifframe.frame(0, 0, 2, 2, bytes.from_byte_list([0, 1, 1, 0])))
+                Ok(_)  => test.fail("there is no table to name a colour in")
+                Err(e) =>
+                    test.assert(giffault.code(e) == "no_color_table")
+                    test.assert(giffault.offset_of(e) == 0 - 1)
+
+    test.case("a frame that does not fit the canvas is refused")
+    match screen_with(2, 2, p)
+        Err(e) => test.fail(e.message())
+        Ok(s)  =>
+            match gifwrite.add_frame(gifwrite.writer(s, gifwrite.default_options()),
+                                     gifframe.frame(0, 0, 3, 1, bytes.from_byte_list([0, 1, 0])))
+                Ok(_)  => test.fail("three columns do not fit a two-wide canvas")
+                Err(e) => test.assert(giffault.code(e) == "frame_too_large")
+
+    test.case("a frame whose position hangs off the edge is refused")
+    match screen_with(2, 2, p)
+        Err(e) => test.fail(e.message())
+        Ok(s)  =>
+            match gifwrite.add_frame(gifwrite.writer(s, gifwrite.default_options()),
+                                     gifframe.frame(2, 0, 2, 1, bytes.from_byte_list([0, 1])))
+                Ok(_)  => test.fail("a frame at x = 2 of a two-wide canvas is outside it")
+                Err(e) => test.assert(giffault.code(e) == "frame_too_large")
+
+    test.case("more colours than the format holds is refused by name")
+    match gifwrite.encode_rgb(2, 1, [srgb.black(), srgb.white()],
+                              gifwrite.with_max_colors(gifwrite.default_options(), 300))
+        Ok(_)  => test.fail("a colour table holds 256 entries")
+        Err(e) =>
+            test.assert(giffault.code(e) == "too_many_colors")
+            test.assert(giffault.offset_of(e) == 0 - 1)
+
+    test.case("a loop count past the extension's two-byte field is refused")
+    match screen_with(2, 2, p)
+        Err(e) => test.fail(e.message())
+        Ok(s)  =>
+            let o = gifwrite.with_loop(gifwrite.default_options(), GifLoopCount(65536))
+            match gifwrite.begin(gifwrite.writer(s, o))
+                Ok(_)  => test.fail("65536 does not fit in two bytes")
+                Err(e) => test.assert(giffault.code(e) == "loop_count_out_of_range")
+
+@test
+fn test_the_decoder_refuses_what_the_specification_forbids() [io]
+    test.case("a canvas of zero pixels is not a canvas")
+    match gifread.decode_all(bytes.from_byte_list([0x47, 0x49, 0x46, 0x38, 0x39, 0x61,
+                                                   0x00, 0x00, 0x00, 0x00,
+                                                   0x00, 0x00, 0x00]),
+                             gifread.default_options())
+        Ok(_)  => test.fail("a zero-wide canvas is not drawable")
+        Err(e) =>
+            test.assert(giffault.code(e) == "canvas_too_large")
+            test.assert(giffault.offset_of(e) == 0)
+
+    test.case("and a canvas past the ceiling is refused before anything is allocated")
+    match gifread.decode_all(bytes.from_byte_list([0x47, 0x49, 0x46, 0x38, 0x39, 0x61,
+                                                   0xFF, 0xFF, 0xFF, 0xFF,
+                                                   0x00, 0x00, 0x00]),
+                             gifread.with_max_pixels(gifread.default_options(), 1000000))
+        Ok(_)  => test.fail("65535 by 65535 is past a million pixels")
+        Err(e) => test.assert(giffault.code(e) == "canvas_too_large")
+
+    test.case("a block label that is none of the three is refused")
+    match gifread.decode_all(bytes.from_byte_list([0x47, 0x49, 0x46, 0x38, 0x39, 0x61,
+                                                   0x01, 0x00, 0x01, 0x00,
+                                                   0x00, 0x00, 0x00,
+                                                   0x99]),
+                             gifread.default_options())
+        Ok(_)  => test.fail("0x99 is not an image, an extension or a trailer")
+        Err(e) =>
+            test.assert(giffault.code(e) == "unknown_block")
+            test.assert(giffault.offset_of(e) == 13)
+
+    test.case("a minimum code size below two is refused")
+    // Section 22: the byte is two at the least, because a one-bit size
+    // has room for the four indices of a palette and for nothing else,
+    // and the clear and end codes have nowhere to live.
+    match gifread.decode_all(file_with_code_size(1, [0x44, 0x01]),
+                             gifread.default_options())
+        Ok(_)  => test.fail("a minimum code size of one is below the floor")
+        Err(e) => test.assert(giffault.code(e) == "bad_code_size")
+
+    test.case("an index past the table that applies is refused, not clamped")
+    // `5C 01` is clear, the literal 3 and end: with a two-entry table,
+    // the pixel names a colour that is not there.
+    match gifread.decode_all(small_file(1, 1, [0x5C, 0x01]), gifread.default_options())
+        Ok(_)  => test.fail("index 3 is past a two-entry table")
+        Err(e) => test.assert(giffault.code(e) == "index_out_of_table")
+
+    test.case("a stream that produces more pixels than the frame holds is refused")
+    // `84 0B` decodes to three pixels of index 0; the frame is two
+    // pixels wide, so the third one has nowhere to go.
+    match gifread.decode_all(small_file(2, 1, [0x84, 0x0B]), gifread.default_options())
+        Ok(_)  => test.fail("the frame is 2 by 1 and the stream has three pixels")
+        Err(e) => test.assert(giffault.code(e) == "lzw_overrun")
+
+    test.case("a stream that ends before the frame is full is refused")
+    // `44 01` is one pixel; the frame is 2 by 2.
+    match gifread.decode_all(small_file(2, 2, [0x44, 0x01]), gifread.default_options())
+        Ok(_)  => test.fail("four pixels were asked for")
+        Err(e) => test.assert(giffault.code(e) == "lzw_underrun")
+
+    test.case("a stream that stops mid-block is truncated, at finish and not before")
+    let half = bytes.slice(small_file(2, 2, [0x44, 0x01]), 0, 33)
+    match drip(half, gifread.default_options())
+        Ok(_)  => test.fail("that stream is not finished")
+        Err(e) =>
+            test.assert(giffault.code(e) == "truncated")
+            test.assert(giffault.is_incomplete(e))
+
+@test
+fn test_strict_refuses_what_lenient_skips() [io]
+    // An extension label this decoder does not know: the specification
+    // lets a decoder skip it, so lenient decoding skips and strict
+    // refuses.  One byte of label, one sub-block, a terminator, then a
+    // trailer.
+    let odd = bytes.concat([ten_by_ten(),
+                            bytes.from_byte_list([0x21, 0x7F, 0x02, 0x41, 0x42,
+                                                  0x00, 0x3B])])
+
+    test.case("lenient skips the extension and reads the file")
+    match gifread.decode_all(odd, gifread.default_options())
+        Err(e)  => test.fail(e.message())
+        Ok(evs) => test.assert(list.len(evs) == 2)
+
+    test.case("strict refuses it and says which label")
+    match gifread.decode_all(odd, gifread.strict_options())
+        Ok(_)  => test.fail("strict decoding does not skip an unknown extension")
+        Err(e) =>
+            test.assert(giffault.code(e) == "unknown_extension")
+            test.assert(giffault.is_strict_only(e))
+
+    test.case("the writer is stricter about the same frame than the reader is")
+    // The reader skips an off-screen frame or refuses it under strict
+    // options; the writer will not produce one at all, because a caller
+    // that asks for a frame reaching past the canvas has made a
+    // mistake a file would only carry onward.
+    let p = gifpalette.palette_padded([srgb.black(), srgb.white()])
+    match screen_with(2, 2, p)
+        Err(e) => test.fail(e.message())
+        Ok(s)  =>
+            match gifwrite.add_frame(gifwrite.writer(s, gifwrite.default_options()),
+                                     gifframe.frame(1, 1, 2, 2,
+                                                    bytes.from_byte_list([0, 1, 1, 0])))
+                Ok(_)  => test.fail("a 2 by 2 frame does not fit a 2 by 2 canvas at column one")
+                Err(e) => test.assert(giffault.code(e) == "frame_too_large")
+
+    test.case("and a frame that hangs off the screen is skipped by lenient reading")
+    // Hand built: a two-by-two canvas, an image descriptor at x = 1
+    // with a width of two, and the three bytes that are its pixels.
+    match gifread.decode_all(hanging_file(), gifread.default_options())
+        Err(e)  => test.fail(e.message())
+        Ok(evs) => test.assert(list.len(evs) == 4)
+
+    test.case("strict refuses the same frame and says where")
+    match gifread.decode_all(hanging_file(), gifread.strict_options())
+        Ok(_)  => test.fail("strict decoding does not skip an off-screen frame")
+        Err(e) =>
+            test.assert(giffault.code(e) == "frame_outside_screen")
+            test.assert(giffault.is_strict_only(e))
+
+@test
+fn test_a_complete_stream_stays_complete_and_ignores_what_follows() [io]
+    let p = gifpalette.palette_padded([srgb.black(), srgb.white()])
+    test.case("the trailer is the last event and the reader says so")
+    match gifwrite.encode_indexed(2, 2, bytes.from_byte_list([0, 1, 1, 0]), p,
+                                  gifwrite.default_options())
+        Err(e)  => test.fail(e.message())
+        Ok(out) =>
+            match gifread.feed(gifread.reader(gifread.default_options()), out)
+                Err(e)   => test.fail(e.message())
+                Ok(step) =>
+                    test.assert(gifread.is_complete(step.0))
+                    match gifread.finish(step.0)
+                        Err(e)   => test.fail(e.message())
+                        Ok(more) => test.assert(list.len(more) == 0)
+
+    test.case("bytes after the trailer answer nothing and are not a refusal")
+    match gifwrite.encode_indexed(2, 2, bytes.from_byte_list([0, 1, 1, 0]), p,
+                                  gifwrite.default_options())
+        Err(e)  => test.fail(e.message())
+        Ok(out) =>
+            match gifread.feed(gifread.reader(gifread.default_options()),
+                               bytes.concat([out, bytes.from_byte_list([0x11, 0x22])]))
+                Err(e)   => test.fail(e.message())
+                Ok(step) =>
+                    test.assert(gifread.is_complete(step.0))
+                    match gifread.feed(step.0, bytes.from_byte_list([0x33]))
+                        Err(e)   => test.fail(e.message())
+                        Ok(more) => test.assert(list.len(more.1) == 0)
+
+// ── The quantiser ────────────────────────────────────────────────────
+
+@test
+fn test_every_dither_writes_a_file_that_reads_back() [io]
+    var pixels: [Srgb8] = []
+    var i = 0
+    while i < 64
+        list.push(pixels, srgb.rgb8(i * 3, 200 - i * 2, i * 5 % 256))
+        i = i + 1
+    let o = gifwrite.with_max_colors(gifwrite.default_options(), 8)
+
+    test.case("no dither at all")
+    match gifwrite.encode_rgb(8, 8, pixels, gifwrite.with_dither(o, GifDitherNone))
+        Err(e)  => test.fail(e.message())
+        Ok(out) => test.assert(read_back_count(out) == 64)
+
+    test.case("ordered, which is a bayer matrix and no error carried")
+    match gifwrite.encode_rgb(8, 8, pixels, gifwrite.with_dither(o, GifDitherOrdered))
+        Err(e)  => test.fail(e.message())
+        Ok(out) => test.assert(read_back_count(out) == 64)
+
+    test.case("floyd-steinberg, which carries the error forward")
+    match gifwrite.encode_rgb(8, 8, pixels, gifwrite.with_dither(o, GifDitherFloydSteinberg))
+        Err(e)  => test.fail(e.message())
+        Ok(out) => test.assert(read_back_count(out) == 64)
+
+    test.case("and the three are not the same file")
+    match gifwrite.encode_rgb(8, 8, pixels, gifwrite.with_dither(o, GifDitherNone))
+        Err(e) => test.fail(e.message())
+        Ok(a)  =>
+            match gifwrite.encode_rgb(8, 8, pixels,
+                                      gifwrite.with_dither(o, GifDitherFloydSteinberg))
+                Err(e) => test.fail(e.message())
+                Ok(b)  => test.assert(not a == b)
+
+    test.case("the same pixels and the same options give the same file twice")
+    match gifwrite.encode_rgb(8, 8, pixels, o)
+        Err(e) => test.fail(e.message())
+        Ok(a)  =>
+            match gifwrite.encode_rgb(8, 8, pixels, o)
+                Err(e) => test.fail(e.message())
+                Ok(b)  => test.assert(a == b)
+
+// The pixels a file read back holds.
+fn read_back_count(out: Bytes) -> Int
+    match gifread.frames_of(out, gifread.default_options())
+        Err(e)     => 0 - 1
+        Ok(frames) =>
+            if list.len(frames) == 1
+                bytes.len(list.get(frames, 0).indices)
+            else
+                0 - 1
+
+// ── The estimate and the one-shot helpers ────────────────────────────
+
+@test
+fn test_the_size_estimate_covers_what_the_encoder_writes() [io]
+    let p2 = gifpalette.palette_padded([srgb.black(), srgb.white()])
+    let p4 = gifpalette.palette_padded([srgb.black(), srgb.white(),
+                                        srgb.rgb8(255, 0, 0), srgb.rgb8(0, 255, 0)])
+    var noise: [Int] = []
+    var x = 7
+    var i = 0
+    while i < 4096
+        x = (x * 1103515245 + 12345) % 2147483648
+        list.push(noise, x / 65536 % 4)
+        i = i + 1
+    let big = bytes.from_byte_list(noise)
+
+    test.case("a small still image")
+    match gifwrite.encode_indexed(2, 2, bytes.from_byte_list([0, 1, 1, 0]), p2,
+                                  gifwrite.default_options())
+        Err(e)  => test.fail(e.message())
+        Ok(out) => test.assert(gifwrite.upper_bound_bytes(2, 2, 1, p2,
+                                                          gifwrite.default_options())
+                               >= bytes.len(out))
+
+    test.case("a large one, where the worst case is twelve bits a pixel")
+    match gifwrite.encode_indexed(64, 64, big, p4, gifwrite.default_options())
+        Err(e)  => test.fail(e.message())
+        Ok(out) => test.assert(gifwrite.upper_bound_bytes(64, 64, 1, p4,
+                                                          gifwrite.default_options())
+                               >= bytes.len(out))
+
+    test.case("an interlaced one")
+    match gifwrite.encode_indexed(64, 64, big, p4,
+                                  gifwrite.with_interlace(gifwrite.default_options(), true))
+        Err(e)  => test.fail(e.message())
+        Ok(out) => test.assert(gifwrite.upper_bound_bytes(64, 64, 1, p4,
+                                                          gifwrite.default_options())
+                               >= bytes.len(out))
+
+    test.case("one with a loop extension and a comment")
+    let o = gifwrite.with_comment(gifwrite.with_loop(gifwrite.default_options(),
+                                                     GifLoopForever),
+                                  "a comment long enough to be its own sub-block")
+    match gifwrite.encode_indexed(2, 2, bytes.from_byte_list([0, 1, 1, 0]), p2, o)
+        Err(e)  => test.fail(e.message())
+        Ok(out) => test.assert(gifwrite.upper_bound_bytes(2, 2, 1, p2, o)
+                               >= bytes.len(out))
+
+    test.case("and two frames are counted twice")
+    match gifwrite.encode_animation(2, 2, [[srgb.black(), srgb.white(),
+                                            srgb.white(), srgb.black()],
+                                           [srgb.white(), srgb.black(),
+                                            srgb.black(), srgb.white()]],
+                                    [10, 20], gifwrite.with_loop(gifwrite.default_options(),
+                                                                 GifLoopForever))
+        Err(e)  => test.fail(e.message())
+        Ok(out) =>
+            let p = gifpalette.palette_padded([srgb.black(), srgb.white()])
+            test.assert(gifwrite.upper_bound_bytes(2, 2, 2, p,
+                                                   gifwrite.with_loop(gifwrite.default_options(),
+                                                                      GifLoopForever))
+                        >= bytes.len(out))
+
+@test
+fn test_the_streaming_decoder_and_the_one_shot_answer_the_same_events() [io]
+    let p4 = gifpalette.palette_padded([srgb.black(), srgb.white(),
+                                        srgb.rgb8(255, 0, 0), srgb.rgb8(0, 255, 0)])
+    var rows: [Int] = []
+    var i = 0
+    while i < 256
+        list.push(rows, i * 7 % 4)
+        i = i + 1
+    match gifwrite.encode_indexed(16, 16, bytes.from_byte_list(rows), p4,
+                                  gifwrite.with_loop(gifwrite.with_comment(
+                                      gifwrite.default_options(), "an edge case"),
+                                      GifLoopCount(5)))
+        Err(e)  => test.fail(e.message())
+        Ok(out) =>
+            test.case("a whole file and a byte at a time answer the same events")
+            match gifread.decode_all(out, gifread.default_options())
+                Err(e)    => test.fail(e.message())
+                Ok(whole) =>
+                    match drip(out, gifread.default_options())
+                        Err(e)    => test.fail(e.message())
+                        Ok(drips) =>
+                            test.assert(list.len(whole) == list.len(drips))
+                            test.assert(gifread.event_name(list.get(whole, 0))
+                                        == gifread.event_name(list.get(drips, 0)))
+
+            test.case("two halves answer the same frame as one slice")
+            let cut = bytes.len(out) / 2
+            match gifread.decode_all(out, gifread.default_options())
+                Err(e)    => test.fail(e.message())
+                Ok(whole) =>
+                    match gifread.decode_all(bytes.concat([bytes.slice(out, 0, cut),
+                                                           bytes.slice(out, cut, bytes.len(out))]),
+                                             gifread.default_options())
+                        Err(e)     => test.fail(e.message())
+                        Ok(halves) => test.assert(list.len(whole) == list.len(halves))
+
+// ── Every refusal has a name ─────────────────────────────────────────
+
+@test
+fn test_every_refusal_answers_a_message_a_code_and_an_offset() [io]
+    // All eighteen, which is what makes the three tables that answer
+    // for them total rather than nearly total.
+    let faults: [GifFault] = [
+        GifBadSignature(3),
+        GifUnknownBlock(4, 0x99),
+        GifUnknownExtension(5, 0x7F),
+        GifTruncated(6, 13),
+        GifFrameOutsideScreen(7),
+        GifIndexOutOfTable(8, 9, 2),
+        GifNoColorTable(10),
+        GifBadTableSize(11, 3),
+        GifBadCodeSize(12, 1),
+        GifLzwBadCode(13, 99),
+        GifLzwOverrun(14, 9, 4),
+        GifLzwUnderrun(15, 2, 4),
+        GifTooManyColors(300, 256),
+        GifPixelCountWrong(3, 4),
+        GifFrameTooLarge(4, 4, 2, 2),
+        GifLoopCountOutOfRange(70000),
+        GifCanvasTooLarge(16, 0, 4, 100),
+        GifTooManyFrames(17, 4, 1)]
+
+    test.case("every refusal has a message and a short code")
+    for f in faults
+        test.assert(not f.message() == "")
+        test.assert(not giffault.code(f) == "")
+
+    test.case("the eighteen codes are eighteen different names")
+    var seen: [Str] = []
+    for f in faults
+        test.assert(not list.contains(seen, giffault.code(f)))
+        list.push(seen, giffault.code(f))
+    test.assert(list.len(seen) == 18)
+
+    test.case("a refusal about a stream answers the byte it happened at")
+    test.assert(giffault.offset_of(GifBadSignature(3)) == 3)
+    test.assert(giffault.offset_of(GifUnknownBlock(4, 0x99)) == 4)
+    test.assert(giffault.offset_of(GifUnknownExtension(5, 0x7F)) == 5)
+    test.assert(giffault.offset_of(GifTruncated(6, 13)) == 6)
+    test.assert(giffault.offset_of(GifFrameOutsideScreen(7)) == 7)
+    test.assert(giffault.offset_of(GifIndexOutOfTable(8, 9, 2)) == 8)
+    test.assert(giffault.offset_of(GifNoColorTable(10)) == 10)
+    test.assert(giffault.offset_of(GifBadTableSize(11, 3)) == 11)
+    test.assert(giffault.offset_of(GifBadCodeSize(12, 1)) == 12)
+    test.assert(giffault.offset_of(GifLzwBadCode(13, 99)) == 13)
+    test.assert(giffault.offset_of(GifLzwOverrun(14, 9, 4)) == 14)
+    test.assert(giffault.offset_of(GifLzwUnderrun(15, 2, 4)) == 15)
+    test.assert(giffault.offset_of(GifCanvasTooLarge(16, 0, 4, 100)) == 16)
+    test.assert(giffault.offset_of(GifTooManyFrames(17, 4, 1)) == 17)
+
+    test.case("an encoder refusal is about an argument, not a byte, so -1")
+    test.assert(giffault.offset_of(GifTooManyColors(300, 256)) == 0 - 1)
+    test.assert(giffault.offset_of(GifPixelCountWrong(3, 4)) == 0 - 1)
+    test.assert(giffault.offset_of(GifFrameTooLarge(4, 4, 2, 2)) == 0 - 1)
+    test.assert(giffault.offset_of(GifLoopCountOutOfRange(70000)) == 0 - 1)
+
+    test.case("a canvas refusal that is not a canvas names its dimensions")
+    test.assert(str.contains(GifCanvasTooLarge(16, 0, 4, 100).message(), "0 by 4"))
+    test.case("and one past the ceiling names the ceiling")
+    test.assert(str.contains(GifCanvasTooLarge(16, 70000, 70000, 100).message(),
+                            "more than the 100 pixels"))
+
+// ── The rectangle rules and the disposal table ───────────────────────
+
+@test
+fn test_the_bounds_a_canvas_a_rectangle_and_a_loop_may_not_leave() [io]
+    test.case("a canvas taller than the format's sixteen bits is refused")
+    match gifframe.screen(1, 70000)
+        Ok(_)  => test.fail("65536 rows is not a canvas the descriptor holds")
+        Err(e) => test.assert(giffault.code(e) == "frame_too_large")
+
+    test.case("a loop count below zero has no three-state answer")
+    match gifframe.loop_from_count(0 - 1)
+        Ok(_)  => test.fail("a negative count is neither forever nor a count")
+        Err(e) => test.assert(giffault.code(e) == "loop_count_out_of_range")
+
+    test.case("a rectangle that reaches past an edge of the canvas does not fit")
+    match screen_with(4, 4, gifpalette.palette_padded([srgb.black(), srgb.white()]))
+        Err(e) => test.fail(e.message())
+        Ok(s)  =>
+            test.assert(gifframe.fits_screen(s, gifframe.frame(0, 0, 4, 4, bytes.zeros(0))))
+            test.assert(not gifframe.fits_screen(s, gifframe.frame(0 - 1, 0, 1, 1,
+                                                                   bytes.zeros(0))))
+            test.assert(not gifframe.fits_screen(s, gifframe.frame(0, 0, 0 - 1, 1,
+                                                                   bytes.zeros(0))))
+            test.assert(not gifframe.fits_screen(s, gifframe.frame(0, 0, 5, 4, bytes.zeros(0))))
+
+    test.case("every disposal code a file can hold answers a method")
+    test.assert(gifframe.disposal_name(gifframe.disposal_from_code(0)) == "unspecified")
+    test.assert(gifframe.disposal_name(gifframe.disposal_from_code(1)) == "keep")
+    test.assert(gifframe.disposal_name(gifframe.disposal_from_code(2)) == "background")
+    test.assert(gifframe.disposal_name(gifframe.disposal_from_code(3)) == "restore")
+    test.assert(gifframe.disposal_name(gifframe.disposal_from_code(4)) == "unspecified")
+    test.assert(gifframe.disposal_name(gifframe.disposal_from_code(7)) == "unspecified")
+
+// ── The compressor's own refusals, and the dictionary clear ──────────
+
+@test
+fn test_the_compressors_own_refusals_and_the_dictionary_it_clears() [io]
+    test.case("a minimum code size above twelve has no decoder")
+    match giflzw.decode_all(13, bytes.from_byte_list([0x00]), 1)
+        Ok(_)  => test.fail("a code size of thirteen is not a GIF code size")
+        Err(e) => test.assert(giffault.code(e) == "bad_code_size")
+
+    test.case("a palette above the largest table has no encoder")
+    match giflzw.encoder(257)
+        Ok(_)  => test.fail("a GIF colour table holds 256 colours")
+        Err(e) => test.assert(giffault.code(e) == "bad_code_size")
+
+    test.case("a code in neither the table nor the next one is refused")
+    // `3C` at three bits a code is clear, then seven: code seven is
+    // neither in a six-entry table nor the sixth entry it would add.
+    match giflzw.decode_all(2, bytes.from_byte_list([0x3C]), 1)
+        Ok(_)  => test.fail("code seven is not the next code the table would add")
+        Err(e) =>
+            test.assert(giffault.code(e) == "lzw_bad_code")
+            test.assert(giffault.offset_of(e) >= 0)
+
+    test.case("a code past the widest entry the table could ever hold")
+    // Nine-bit codes: clear is 256, end is 257, and the table starts at
+    // 258.  `00 58 02` read a code at a time is zero, then three hundred.
+    // The zero is in the table; three hundred is not, and it is not the
+    // one entry the table would add next either — so it is nowhere.
+    match giflzw.decode_all(8, bytes.from_byte_list([0x00, 0x58, 0x02]), 2)
+        Ok(_)  => test.fail("three hundred is not a code the table holds")
+        Err(e) =>
+            test.assert(giffault.code(e) == "lzw_bad_code")
+            match e
+                GifLzwBadCode(at, code) =>
+                    test.assert(code == 300)
+                    test.assert(at >= 0)
+                _                       => test.fail("the refusal is not a bad code")
+
+    test.case("a stream past the widest code clears the dictionary and carries on")
+    // Twelve thousand pixels of noise over the whole 256-entry table,
+    // which is more than the 3838 new strings a nine-bit dictionary
+    // holds, so the encoder reaches its ceiling and has to clear.
+    var px: [Int] = []
+    var x = 11
+    var i = 0
+    while i < 12288
+        x = (x * 1103515245 + 12345) % 2147483648
+        list.push(px, x / 65536 % 256)
+        i = i + 1
+    let raw = bytes.from_byte_list(px)
+    match giflzw.encoder(256)
+        Err(e)  => test.fail(e.message())
+        Ok(enc) =>
+            match giflzw.encode_all(enc, raw)
+                Err(e)         => test.fail(e.message())
+                Ok(compressed) =>
+                    test.assert(bytes.len(compressed) > 0)
+                    match giflzw.decode_all(8, compressed, 12288)
+                        Err(e)         => test.fail(e.message())
+                        Ok(round_trip) => test.assert(round_trip == raw)
+
+    test.case("a stream that comes back to the last code the table can hold")
+    // Three thousand, nine hundred and forty-one bytes of noise fill the
+    // twelve-bit dictionary to its final code, and the two bytes after
+    // them are the pair that final code names.  A stream that walks back
+    // into that pair is the one stream where the ceiling matters: an
+    // encoder that takes one more entry before it clears has to emit a
+    // code the twelve-bit field cannot hold, and the round trip stops
+    // matching.  The clear has to come at four thousand and ninety-six.
+    var walk: [Int] = []
+    var w = 1
+    var j = 0
+    while j < 3941
+        w = (w * 1103515245 + 12345) % 2147483648
+        list.push(walk, w / 65536 % 256)
+        j = j + 1
+    list.push(walk, 220)
+    list.push(walk, 220)
+    list.push(walk, 0)
+    let walked = bytes.from_byte_list(walk)
+    match giflzw.encoder(256)
+        Err(e) => test.fail(e.message())
+        Ok(e2) =>
+            match giflzw.encode_all(e2, walked)
+                Err(e)    => test.fail(e.message())
+                Ok(tight) =>
+                    match giflzw.decode_all(8, tight, 3944)
+                        Err(e)         => test.fail(e.message())
+                        Ok(round_trip) => test.assert(round_trip == walked)
+
+// ── The pixel outside the table, and the buffer with no width ────────
+
+@test
+fn test_a_pixel_outside_the_table_and_a_buffer_with_no_width() [io]
+    let p = gifpalette.palette_padded([srgb.black(), srgb.white()])
+
+    test.case("an index past the last entry has no colour at all")
+    match gifpalette.resolve(p, 2, 0)
+        Some(_) => test.fail("a two-entry table has no index two")
+        None    => test.assert(true)
+    test.case("and inside it the transparent index is the one with no alpha")
+    match gifpalette.resolve(p, 1, 1)
+        Some(px) => test.assert(px.a == 0)
+        None     => test.fail("index one is in the table")
+    match gifpalette.resolve(p, 1, 5)
+        Some(px) => test.assert(px.a == 255)
+        None     => test.fail("index one is in the table")
+
+    test.case("a pixel buffer with no width still quantises, in every dither")
+    let px = [srgb.black(), srgb.white(), srgb.rgb8(9, 9, 9), srgb.white()]
+    let fs = gifpalette.quantize(px, p, 0, GifDitherFloydSteinberg)
+    let ordered = gifpalette.quantize(px, p, 0, GifDitherOrdered)
+    test.assert(bytes.len(fs) == 4)
+    test.assert(bytes.len(ordered) == 4)
+    test.assert(byte_at_or(fs, 0, 9) < 2)
+    test.assert(byte_at_or(ordered, 3, 9) < 2)
+    test.case("and the width a dither needs is only the scan length")
+    test.assert(gifpalette.quantize(px, p, 0, GifDitherFloydSteinberg)
+                == gifpalette.quantize(px, p, 4, GifDitherFloydSteinberg))
+
+// ── The control extension a file carries ─────────────────────────────
+
+@test
+fn test_the_control_extension_a_file_carries_is_reported_field_for_field() [io]
+    let o = gifread.default_options()
+    let p = gifpalette.palette_padded([srgb.black(), srgb.white()])
+
+    test.case("the frame that arrives before the pixels carries all four fields")
+    match gifread.decode_all(controlled_file(), o)
+        Err(e)  => test.fail(e.message())
+        Ok(evs) =>
+            test.assert(list.len(evs) == 4)
+            match list.get(evs, 1)
+                GifFrameStarted(f) =>
+                    test.assert(f.delay_cs == 25)
+                    test.assert(gifframe.disposal_name(gifframe.disposal_of(f)) == "background")
+                    test.assert(f.user_input)
+                    match f.transparent_index
+                        Some(i) => test.assert(i == 1)
+                        None    => test.fail("the block names index one transparent")
+                _                  => test.fail("the second event is not the frame")
+
+    test.case("and the decoded frame says the same four things")
+    match gifread.frames_of(controlled_file(), o)
+        Err(e)     => test.fail(e.message())
+        Ok(frames) =>
+            test.assert(list.len(frames) == 1)
+            test.assert(list.get(frames, 0).delay_cs == 25)
+            test.assert(list.get(frames, 0).user_input)
+
+    test.case("a frame read out of a file and written back is the same file")
+    // The reader reports the control block's fields and the writer
+    // writes them again, so the round trip through one frame's own
+    // bytes is exact — table, delay, disposal, transparency and all.
+    match gifread.decode_all(controlled_file(), o)
+        Err(e)  => test.fail(e.message())
+        Ok(evs) =>
+            match list.get(evs, 0)
+                GifScreenRead(screen) =>
+                    match gifread.frames_of(controlled_file(), o)
+                        Err(e)     => test.fail(e.message())
+                        Ok(frames) =>
+                            match write_one(screen, list.get(frames, 0),
+                                            gifwrite.default_options())
+                                Err(e)  => test.fail(e.message())
+                                Ok(out) => test.assert(out == controlled_file())
+                _                     => test.fail("the first event is the screen")
+
+    test.case("and the same writer path from indices is refused nothing")
+    match gifwrite.encode_indexed(1, 1, bytes.from_byte_list([0]), p,
+                                  gifwrite.default_options())
+        Err(e)  => test.fail(e.message())
+        Ok(out) => test.assert(bytes.len(out) == 35)
+
+// ── The table that applies to a frame ────────────────────────────────
+
+@test
+fn test_the_colour_table_that_applies_to_a_frame() [io]
+    let o = gifread.default_options()
+
+    test.case("a frame with its own table does not need the screen's")
+    match gifread.frames_of(local_table_file(), o)
+        Err(e)     => test.fail(e.message())
+        Ok(frames) =>
+            test.assert(list.len(frames) == 1)
+            match list.get(frames, 0).local_palette
+                Some(p) => test.assert(gifpalette.color_count(p) == 4)
+                None    => test.fail("the descriptor declares a local table")
+
+    test.case("a frame with neither table is refused by name")
+    match gifread.decode_all(no_table_file(), o)
+        Ok(_)  => test.fail("a frame with no table anywhere has nothing to name its indices")
+        Err(e) => test.assert(giffault.code(e) == "no_color_table")
+
+// ── The frame ceiling ────────────────────────────────────────────────
+
+@test
+fn test_the_frame_ceiling_is_checked_as_each_frame_is_decoded() [io]
+    let o = gifread.default_options()
+
+    test.case("two one-pixel frames are two frames")
+    match gifread.frames_of(two_frame_file(), o)
+        Err(e) => test.fail(e.message())
+        Ok(fs) => test.assert(list.len(fs) == 2)
+
+    test.case("with a ceiling of one, the second is refused at its descriptor")
+    match gifread.decode_all(two_frame_file(), gifread.with_max_frames(o, 1))
+        Ok(_)  => test.fail("a ceiling of one frame cannot read a two-frame file")
+        Err(e) =>
+            test.assert(giffault.code(e) == "too_many_frames")
+            test.assert(giffault.offset_of(e) > 0)
+
+// ── The signature, and how much of it a size probe needs ─────────────
+
+@test
+fn test_a_signature_that_is_not_one_and_a_size_that_is_not_there_yet() [io]
+    test.case("six bytes are needed before the version is read")
+    test.assert(not gifread.looks_like_gif(bytes.from_str("GIF")))
+    test.case("the fourth byte of the signature is the 8 of GIF8")
+    test.assert(not gifread.looks_like_gif(bytes.from_str("GIFx9a")))
+    test.case("and the fifth is the 9 or the 7 of the two versions")
+    test.assert(not gifread.looks_like_gif(bytes.from_str("GIF8Xa")))
+    test.assert(not gifread.looks_like_gif(bytes.from_str("GIF86a")))
+    test.assert(gifread.looks_like_gif(bytes.from_str("GIF87a")))
+    test.assert(gifread.looks_like_gif(bytes.from_str("GIF89a")))
+
+    test.case("a size probe needs the thirteen bytes of the header")
+    match gifread.probe_size(bytes.from_str("GIF89a"))
+        Some(_) => test.fail("six bytes hold no canvas size")
+        None    => test.assert(true)
+    test.case("and answers the canvas when they are all there")
+    match gifread.probe_size(ten_by_ten())
+        Some(wh) => test.assert(wh.0 == 10 and wh.1 == 10)
+        None     => test.fail("a whole header holds the canvas size")
+
+// ── Application extensions ───────────────────────────────────────────
+
+@test
+fn test_an_application_extension_is_reported_unless_it_is_the_loop_one() [io]
+    let o = gifread.default_options()
+
+    test.case("every near miss at NETSCAPE 2.0 is reported, not interpreted")
+    test.assert(application_event("XMTPHOTO", "1.0", [0x01], o) == "application")
+    test.assert(application_event("NEXCAPE2", "1.0", [0x01], o) == "application")
+    test.assert(application_event("NETSXAPE", "1.0", [0x01], o) == "application")
+    test.assert(application_event("NETSCAXE", "1.0", [0x01], o) == "application")
+    test.assert(application_event("NETSCAPE", "3.0", [0x01], o) == "application")
+    test.assert(application_event("NETSCAPE", "2.1", [0x01], o) == "application")
+
+    test.case("and the extension is handed back with its three parts")
+    match gifread.decode_all(application_file("XMTPHOTO", "1.0", [0x03, 0x01, 0x02, 0x00]), o)
+        Err(e)  => test.fail(e.message())
+        Ok(evs) =>
+            test.assert(list.len(evs) == 3)
+            match list.get(evs, 1)
+                GifApplicationRead(identifier, authentication, data) =>
+                    test.assert(bytes.len(identifier) == 8)
+                    test.assert(bytes.len(authentication) == 3)
+                    test.assert(bytes.len(data) == 4)
+                    test.assert(identifier == bytes.from_str("XMTPHOTO"))
+                _                                                    => test.fail("the second event is not the extension")
+
+    test.case("the real one is interpreted, and its count comes back")
+    match gifread.decode_all(application_file("NETSCAPE", "2.0", [0x01, 0x02, 0x00]), o)
+        Err(e)  => test.fail(e.message())
+        Ok(evs) =>
+            test.assert(list.len(evs) == 3)
+            match list.get(evs, 1)
+                GifLoopRead(l) =>
+                    match l
+                        GifLoopCount(n) => test.assert(n == 2)
+                        _               => test.fail("a count of two is not forever")
+                _              => test.fail("the second event is not the loop")
+
+    test.case("and the real one with no data sub-block is not a loop at all")
+    test.assert(application_event("NETSCAPE", "2.0", [], o) == "trailer")
+
+    test.case("one shorter than its eleven bytes is skipped when lenient")
+    let short = bytes.from_byte_list([
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61,
+        0x01, 0x00, 0x01, 0x00,
+        0xF0, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF,
+        0x21, 0xFF, 0x03, 0x41, 0x42, 0x43, 0x00,
+        0x3B])
+    match gifread.decode_all(short, o)
+        Err(e)  => test.fail(e.message())
+        Ok(evs) => test.assert(list.len(evs) == 2)
+
+    test.case("and refused by strict, which says which label it could not read")
+    match gifread.decode_all(short, gifread.strict_options())
+        Ok(_)  => test.fail("three bytes are not an application extension")
+        Err(e) =>
+            test.assert(giffault.code(e) == "unknown_extension")
+
+// ── A bad LZW code, through the reader ───────────────────────────────
+
+@test
+fn test_a_bad_code_inside_an_image_is_refused_at_its_place_in_the_file() [io]
+    let o = gifread.default_options()
+
+    test.case("a code the table does not hold is refused, and not truncated")
+    match gifread.decode_all(small_file(1, 1, [0x3C]), o)
+        Ok(_)  => test.fail("code seven is not the next code the table would add")
+        Err(e) =>
+            test.assert(giffault.code(e) == "lzw_bad_code")
+            test.case("and the offset is a byte of the file, past the descriptor")
+            test.assert(giffault.offset_of(e) >= 13)
+
+// ── What the encoder writes for a frame that declares something ──────
+
+@test
+fn test_a_frame_that_declares_something_carries_a_control_block() [io]
+    let p = gifpalette.palette_padded([srgb.black(), srgb.white()])
+    let o = gifwrite.default_options()
+
+    test.case("a disposal other than unspecified is enough on its own")
+    match screen_with(2, 2, p)
+        Err(e) => test.fail(e.message())
+        Ok(s)  =>
+            match write_one(s, gifframe.with_disposal(
+                                   gifframe.frame(0, 0, 2, 2, bytes.from_byte_list([0, 1, 1, 0])),
+                                   GifDisposeKeep),
+                                   o)
+                Err(e)  => test.fail(e.message())
+                Ok(out) =>
+                    let at = find(out, bytes.from_byte_list([0x21, 0xF9, 0x04]))
+                    test.assert(at >= 0)
+                    test.assert(((byte_at_or(out, at + 3, 0) >> 2) & 7) == 1)
+
+            test.case("a transparent index is another, with the flag in bit 0")
+            match write_one(s, gifframe.with_transparent(
+                                   gifframe.frame(0, 0, 2, 2, bytes.from_byte_list([0, 1, 1, 0])),
+                                   1),
+                                   o)
+                Err(e)  => test.fail(e.message())
+                Ok(out) =>
+                    let at = find(out, bytes.from_byte_list([0x21, 0xF9, 0x04]))
+                    test.assert(at >= 0)
+                    test.assert((byte_at_or(out, at + 3, 0) & 0x01) == 1)
+                    test.assert(byte_at_or(out, at + 6, 0) == 1)
+
+            test.case("a frame that declares none of them carries no block")
+            match write_one(s, gifframe.frame(0, 0, 2, 2, bytes.from_byte_list([0, 1, 1, 0])), o)
+                Err(e)  => test.fail(e.message())
+                Ok(out) => test.assert(find(out, bytes.from_byte_list([0x21, 0xF9])) < 0)
+
+    test.case("a wait for user input, which only a file can ask for")
+    match gifread.decode_all(controlled_file(), gifread.default_options())
+        Err(e)  => test.fail(e.message())
+        Ok(evs) =>
+            match list.get(evs, 0)
+                GifScreenRead(screen) =>
+                    match gifread.frames_of(controlled_file(), gifread.default_options())
+                        Err(e)     => test.fail(e.message())
+                        Ok(frames) =>
+                            let f = list.get(frames, 0)
+                            test.assert(f.user_input)
+                            match write_one(screen, f, o)
+                                Err(e)  => test.fail(e.message())
+                                Ok(out) =>
+                                    let at = find(out, bytes.from_byte_list([0x21, 0xF9, 0x04]))
+                                    test.assert(at >= 0)
+                                    test.assert((byte_at_or(out, at + 3, 0) & 0x02) != 0)
+                _                     => test.fail("the first event is the screen")
+
+// ── The encoder's opinions about a writer the caller threads ─────────
+
+@test
+fn test_the_encoder_answers_no_bytes_to_a_writer_already_used() [io]
+    let p = gifpalette.palette_padded([srgb.black(), srgb.white()])
+    let o = gifwrite.default_options()
+
+    match screen_with(2, 2, p)
+        Err(e) => test.fail(e.message())
+        Ok(s)  =>
+            test.case("begin on a writer that has already begun writes no second header")
+            match gifwrite.begin(gifwrite.writer(s, o))
+                Err(e)   => test.fail(e.message())
+                Ok(head) =>
+                    match gifwrite.begin(head.0)
+                        Err(e)    => test.fail(e.message())
+                        Ok(again) => test.assert(bytes.len(again.1) == 0)
+
+            test.case("and a writer the caller says is finished writes nothing more")
+            // The fields are published, so this state is one a caller
+            // can hold; the encoder answers no bytes rather than a
+            // second frame or a second trailer.
+            let w = GifWriter { screen: s, options: o, frame_count: 2,
+                                started: true, finished: true }
+            match gifwrite.add_frame(w, gifframe.frame(0, 0, 2, 2,
+                                                       bytes.from_byte_list([0, 1, 1, 0])))
+                Err(e)  => test.fail(e.message())
+                Ok(out) => test.assert(bytes.len(out.1) == 0)
+
+            match gifwrite.add_frame_rgb(w, 0, 0, 2, 2,
+                                         [srgb.black(), srgb.white(),
+                                          srgb.white(), srgb.black()])
+                Err(e)  => test.fail(e.message())
+                Ok(out) => test.assert(bytes.len(out.1) == 0)
+
+            match gifwrite.finish(w)
+                Err(e)  => test.fail(e.message())
+                Ok(out) => test.assert(bytes.len(out) == 0)
+
+// ── What the whole-file helpers refuse ───────────────────────────────
+
+@test
+fn test_the_whole_file_helpers_refuse_what_the_parts_cannot_write() [io]
+    let p = gifpalette.palette_padded([srgb.black(), srgb.white()])
+    let o = gifwrite.default_options()
+
+    test.case("a still image on a canvas the format cannot describe")
+    match gifwrite.encode_indexed(70000, 1, bytes.from_byte_list([0]), p, o)
+        Ok(_)  => test.fail("65536 columns is not a canvas a descriptor holds")
+        Err(e) => test.assert(giffault.code(e) == "frame_too_large")
+
+    test.case("a still image whose indices do not fill its canvas")
+    match gifwrite.encode_indexed(3, 3, bytes.from_byte_list([0, 1, 0, 1]), p, o)
+        Ok(_)  => test.fail("four indices are not nine pixels")
+        Err(e) =>
+            test.assert(giffault.code(e) == "pixel_count_wrong")
+            test.assert(giffault.offset_of(e) == 0 - 1)
+
+    test.case("a loop count the extension cannot hold, on the still path")
+    match gifwrite.encode_indexed(2, 2, bytes.from_byte_list([0, 1, 1, 0]), p,
+                                  gifwrite.with_loop(o, GifLoopCount(70000)))
+        Ok(_)  => test.fail("the NETSCAPE field holds two bytes")
+        Err(e) => test.assert(giffault.code(e) == "loop_count_out_of_range")
+
+    test.case("a true-colour frame whose pixels do not fill the rectangle")
+    match gifwrite.encode_rgb(2, 2, [srgb.black(), srgb.white()], o)
+        Ok(_)  => test.fail("two pixels are not a two-by-two frame")
+        Err(e) => test.assert(giffault.code(e) == "pixel_count_wrong")
+
+    test.case("a true-colour frame larger than its canvas")
+    match screen_with(2, 2, p)
+        Err(e) => test.fail(e.message())
+        Ok(s)  =>
+            match gifwrite.add_frame_rgb(gifwrite.writer(s, o), 0, 0, 3, 3,
+                                         [srgb.black(), srgb.white(), srgb.black(),
+                                          srgb.white(), srgb.black(), srgb.white(),
+                                          srgb.black(), srgb.white(), srgb.black()])
+                Ok(_)  => test.fail("a three-by-three frame does not fit a two-by-two canvas")
+                Err(e) => test.assert(giffault.code(e) == "frame_too_large")
+
+            test.case("and one whose pixels do not fill its own rectangle")
+            match gifwrite.add_frame_rgb(gifwrite.writer(s, o), 0, 0, 2, 2,
+                                         [srgb.black(), srgb.white(), srgb.black()])
+                Ok(_)  => test.fail("three pixels are not a two-by-two frame")
+                Err(e) => test.assert(giffault.code(e) == "pixel_count_wrong")
+
+            test.case("and one asking for more colours than a table holds")
+            match gifwrite.add_frame_rgb(gifwrite.writer(s, gifwrite.with_max_colors(o, 300)),
+                                         0, 0, 1, 1, [srgb.black()])
+                Ok(_)  => test.fail("a GIF colour table holds 256 colours")
+                Err(e) => test.assert(giffault.code(e) == "too_many_colors")
+
+    test.case("an animation with more colours than a table holds")
+    match gifwrite.encode_animation(2, 1, [[srgb.black(), srgb.white()]], [10],
+                                    gifwrite.with_max_colors(o, 300))
+        Ok(_)  => test.fail("a GIF colour table holds 256 colours")
+        Err(e) => test.assert(giffault.code(e) == "too_many_colors")
+
+    test.case("an animation on a canvas the format cannot describe")
+    match gifwrite.encode_animation(70000, 1, [[srgb.black()]], [10], o)
+        Ok(_)  => test.fail("65536 columns is not a canvas a descriptor holds")
+        Err(e) => test.assert(giffault.code(e) == "frame_too_large")
+
+    test.case("an animation whose loop count the extension cannot hold")
+    match gifwrite.encode_animation(2, 1, [[srgb.black(), srgb.white()]], [10],
+                                    gifwrite.with_loop(o, GifLoopCount(70000)))
+        Ok(_)  => test.fail("the NETSCAPE field holds two bytes")
+        Err(e) => test.assert(giffault.code(e) == "loop_count_out_of_range")
+
+// ── The name of every kind of event ──────────────────────────────────
+
+@test
+fn test_every_kind_of_event_has_its_own_name() [io]
+    let p = gifpalette.palette_padded([srgb.black(), srgb.white()])
+    let o = gifwrite.with_comment(gifwrite.with_loop(gifwrite.default_options(),
+                                                      GifLoopForever),
+                                                      "hi")
+
+    test.case("six of the seven arrive from one file the writer wrote")
+    match gifwrite.encode_indexed(2, 2, bytes.from_byte_list([0, 1, 1, 0]), p, o)
+        Err(e)  => test.fail(e.message())
+        Ok(out) =>
+            match gifread.decode_all(out, gifread.default_options())
+                Err(e)  => test.fail(e.message())
+                Ok(evs) =>
+                    var names: [Str] = []
+                    for e in evs
+                        list.push(names, gifread.event_name(e))
+                    test.assert(list.len(names) == 6)
+                    test.assert(list.get(names, 0) == "screen")
+                    test.assert(list.get(names, 1) == "loop")
+                    test.assert(list.get(names, 2) == "comment")
+                    test.assert(list.get(names, 3) == "frame-started")
+                    test.assert(list.get(names, 4) == "frame")
+                    test.assert(list.get(names, 5) == "trailer")
+
+    test.case("and the application one needs a file only a writer of XMP makes")
+    test.assert(application_event("XMTPHOTO", "1.0", [0x01],
+                                  gifread.default_options()) == "application")

@@ -27,8 +27,10 @@
 // loop over `add_frame_rgb`.
 
 use gifframe
+use giflzw
 use gifpalette
 use srgb
+use giffault
 
 // How a stream is written.
 pub struct GifWriteOptions
@@ -58,6 +60,274 @@ pub struct GifWriter
     // Whether the trailer has been written.
     finished: Bool
 
+// ── The format's fixed values ────────────────────────────────────────
+
+// The three block labels a GIF is built from.
+const BLOCK_IMAGE = 0x2C
+const BLOCK_EXTENSION = 0x21
+const BLOCK_TRAILER = 0x3B
+
+// The three extension labels this encoder writes.
+const EXTENSION_GRAPHIC_CONTROL = 0xF9
+const EXTENSION_COMMENT = 0xFE
+const EXTENSION_APPLICATION = 0xFF
+
+// The bits of a packed field.  Bit 7 says a colour table follows, bit
+// 6 says the rows are interlaced, and bits 2 to 0 are the table's size
+// exponent.  Bits 6 to 4 of the logical screen descriptor's field
+// declare a colour resolution no renderer reads; seven is what every
+// encoder writes there.
+const PACKED_TABLE = 0x80
+const PACKED_INTERLACE = 0x40
+const PACKED_RESOLUTION = 0x70
+
+// The count the NETSCAPE 2.0 extension's two-byte field holds, and the
+// byte count of that extension as a whole.
+const MAX_LOOP_COUNT = 65535
+const LOOP_EXTENSION_BYTES = 19
+
+// A graphic control extension, whole: the label, the sub-block length,
+// the packed field, the delay, the transparent index and the
+// terminator.  A frame that declares a delay, a disposal, a
+// transparent index or user input carries one, and a caller budgeting
+// a buffer cannot know which frames will.
+const CONTROL_EXTENSION_BYTES = 8
+
+// LZW's widest code.  No input emits more than one twelve-bit code per
+// pixel, which is what the size estimate allows for.
+const LZW_WIDEST_CODE = 12
+
+// ── Building one frame ───────────────────────────────────────────────
+
+// A palette's three-byte entries, in the order its indices name them.
+fn table_bytes(p: GifPalette) -> Bytes
+    var out: [Int] = []
+    for c in p.colors
+        list.push(out, c.r & 255)
+        list.push(out, c.g & 255)
+        list.push(out, c.b & 255)
+    bytes.from_byte_list(out)
+
+// The NETSCAPE 2.0 application extension that carries a loop count.
+fn netscape_extension(count: Int) -> Bytes
+    bytes.concat([bytes.u8(BLOCK_EXTENSION), bytes.u8(EXTENSION_APPLICATION), bytes.u8(0x0B),
+                  bytes.from_str("NETSCAPE2.0"),
+                  bytes.from_byte_list([0x03, 0x01, count & 255, (count >>> 8) & 255, 0x00])])
+
+// The loop extension a loop declaration asks for, or no bytes at all
+// when the stream carries no extension.  A count outside the field
+// the extension holds is refused rather than truncated.
+fn loop_extension(l: GifLoop) -> Result<Bytes, GifFault>
+    match l
+        GifLoopAbsent   => Ok(bytes.zeros(0))
+        GifLoopForever  => Ok(netscape_extension(0))
+        GifLoopCount(n) =>
+            if n < 1 or n > MAX_LOOP_COUNT
+                Err(GifLoopCountOutOfRange(n))
+            else
+                Ok(netscape_extension(n))
+
+// The comment extension, when the options carry a comment.  The text
+// is cut into sub-blocks the same way an image's data is.
+fn comment_extension(text: Str) -> Bytes
+    if text == ""
+        return bytes.zeros(0)
+    bytes.concat([bytes.u8(BLOCK_EXTENSION), bytes.u8(EXTENSION_COMMENT),
+                  giflzw.to_sub_blocks(bytes.from_str(text))])
+
+// Whether a frame declares anything the graphic control extension
+// carries: a delay, a disposal, a transparent index or a wait for user
+// input.  A frame that declares nothing gets no extension at all,
+// which is what the smallest file wants.
+fn needs_control(f: GifFrame) -> Bool
+    if f.delay_cs > 0 or f.user_input
+        return true
+    if gifframe.disposal_code(f.disposal) != 0
+        return true
+    match f.transparent_index
+        Some(_) => true
+        None    => false
+
+// The graphic control extension: the disposal, the user-input flag,
+// the delay and the transparent index, in the eight bytes the format
+// gives them.
+fn control_bytes(f: GifFrame) -> Bytes
+    if not needs_control(f)
+        return bytes.zeros(0)
+    var packed = (gifframe.disposal_code(f.disposal) & 7) << 2
+    var transparent = 0
+    if f.user_input
+        packed = packed | 2
+    match f.transparent_index
+        Some(i) =>
+            packed = packed | 1
+            transparent = i & 255
+        None    => ()
+    bytes.from_byte_list([BLOCK_EXTENSION, EXTENSION_GRAPHIC_CONTROL, 0x04, packed,
+                          f.delay_cs & 255, (f.delay_cs >>> 8) & 255, transparent, 0x00])
+
+// The image separator, the image descriptor, and the packed field that
+// names the table the frame's indices are written against.
+fn descriptor_bytes(f: GifFrame, local: Bool, exponent: Int, interlace: Bool) -> Bytes
+    var packed = exponent & 7
+    if local
+        packed = packed | PACKED_TABLE
+    if interlace
+        packed = packed | PACKED_INTERLACE
+    bytes.concat([bytes.u8(BLOCK_IMAGE), bytes.u16_le(f.left), bytes.u16_le(f.top),
+                  bytes.u16_le(f.width), bytes.u16_le(f.height), bytes.u8(packed)])
+
+// The separator, the descriptor and the frame's own colour table when
+// it carries one.  A global table was written with the header, so a
+// frame that has no local one writes no second copy of it.
+fn image_head_bytes(w: GifWriter, f: GifFrame) -> Bytes
+    match f.local_palette
+        Some(local) =>
+            bytes.concat([descriptor_bytes(f, true, gifpalette.size_exponent(local),
+                                           w.options.interlace),
+                          table_bytes(local)])
+        None        =>
+            descriptor_bytes(f, false, 0, w.options.interlace)
+
+// The frame's indices in the order the file stores them: the four-pass
+// order when the stream is interlaced, and the caller's own rows
+// otherwise.  `GifFrame.indices` is de-interlaced whatever the source
+// file did, so this is where the reordering happens, and it is the
+// exact inverse of the decoder's own row walk.
+fn pixels_as_written(w: GifWriter, f: GifFrame) -> readonly Bytes
+    if not w.options.interlace
+        return f.indices
+    let order = gifframe.interlace_row_order(f.height)
+    var out = bytes.zeros(f.width * f.height)
+    for i in 0..f.height
+        let from = list.get(order, i)
+        bytes.copy_into(out, i * f.width, f.indices, from * f.width, f.width)
+    out
+
+// The first index in the frame that is past the end of the table that
+// applies to it, or `None` when every one of them names a colour.
+fn off_table(indices: Bytes, p: GifPalette) -> ?Int
+    let size = gifpalette.color_count(p)
+    let raw = bytes.to_byte_list(indices)
+    var found: ?Int = None
+    var i = 0
+    while i < list.len(raw) and found == None
+        let v = list.get(raw, i) as Int
+        if v >= size
+            found = Some(v)
+        i = i + 1
+    found
+
+// One image's bytes: the control extension when the frame declares
+// something, the separator and descriptor, the code size, and the
+// sub-blocks the compressed indices are stored in.
+fn frame_bytes(w: GifWriter, f: GifFrame, p: GifPalette) -> Result<Bytes, GifFault>
+    let size = gifpalette.color_count(p)
+    // `color_count` of a palette this package builds tops out at 256,
+    // the largest palette `encoder` accepts, and `encode_all` answers
+    // `Ok` on every path, so neither `!` returns early.
+    let enc = giflzw.encoder(size)!
+    let encoded = giflzw.encode_all(enc, pixels_as_written(w, f))!
+    Ok(bytes.concat([control_bytes(f), image_head_bytes(w, f),
+                     bytes.u8(giflzw.minimum_code_size_for(size)),
+                     giflzw.to_sub_blocks(encoded)]))
+
+// ── The whole file in one call ───────────────────────────────────────
+
+// The writer with one more frame behind it.
+fn counted(w: GifWriter) -> GifWriter
+    GifWriter { screen: w.screen, options: w.options, frame_count: w.frame_count + 1,
+                started: w.started, finished: w.finished }
+
+// The writer with its header written.
+fn begun(w: GifWriter) -> GifWriter
+    GifWriter { screen: w.screen, options: w.options, frame_count: w.frame_count,
+                started: true, finished: w.finished }
+
+// The logical screen descriptor: the canvas, the packed field, the
+// background index and the aspect ratio, in the seven bytes the format
+// gives them.
+fn screen_descriptor(s: GifScreen, exponent: Int, table: Bool) -> Bytes
+    var packed = PACKED_RESOLUTION | (exponent & 7)
+    if table
+        packed = packed | PACKED_TABLE
+    bytes.concat([bytes.u16_le(s.width), bytes.u16_le(s.height), bytes.u8(packed),
+                  bytes.u8(s.background_index), bytes.u8(s.aspect_ratio)])
+
+// The signature, the logical screen descriptor and the global colour
+// table when the canvas has one.
+fn header_bytes(w: GifWriter) -> Bytes
+    match w.screen.global_palette
+        None    =>
+            bytes.concat([bytes.from_str("GIF89a"), screen_descriptor(w.screen, 0, false)])
+        Some(p) =>
+            bytes.concat([bytes.from_str("GIF89a"),
+                          screen_descriptor(w.screen, gifpalette.size_exponent(p), true),
+                          table_bytes(p)])
+
+// A single frame covering the whole canvas, in one call: the header,
+// the one frame and the trailer, joined.
+fn still_bytes(s: GifScreen, width: Int, height: Int, indices: Bytes,
+               o: GifWriteOptions) -> Result<Bytes, GifFault>
+    let head = begin(writer(s, o))!
+    let body = add_frame(head.0, gifframe.frame(0, 0, width, height, indices))!
+    // `finish` has no refusing path: both its branches answer `Ok`.
+    let tail = finish(body.0)!
+    Ok(bytes.concat([head.1, body.1, tail]))
+
+// One frame per entry, each with the delay its index names and the one
+// palette every frame is quantised against, so no colour shifts
+// between them.  A frame whose pixel count disagrees with the canvas
+// every frame shares is a refusal, not a resized frame.
+fn timed_frames(w: GifWriter, frames: [[Srgb8]], delays_cs: [Int], width: Int, height: Int,
+                p: GifPalette, d: GifDither) -> Result<(GifWriter, Bytes), GifFault>
+    var cur = w
+    var parts: [Bytes] = []
+    var refused: ?GifFault = None
+    var going = true
+    var i = 0
+    while i < list.len(frames) and going
+        let px = list.get(frames, i)
+        if list.len(px) != width * height
+            refused = Some(GifPixelCountWrong(list.len(px), width * height))
+            going = false
+        else
+            let delay = list.get(delays_cs, i, 0)
+            let ix = gifpalette.quantize(px, p, width, d)
+            let f = gifframe.with_delay(gifframe.frame(0, 0, width, height, ix), delay)
+            match add_frame(cur, f)
+                Err(e)   =>
+                    // cov: skip — the frame's pixel count is checked just above,
+                    // and the canvas and the shared palette before the loop: every
+                    // refusal `add_frame` owns is already spent here.
+                    refused = Some(e)
+                    // cov: skip — the same refusal, one flag down.
+                    going = false
+                Ok(step) =>
+                    cur = step.0
+                    list.push(parts, bytes.clone(step.1))
+        i = i + 1
+    match refused
+        Some(e) => Err(e)
+        None    => Ok((cur, bytes.concat(parts)))
+
+// The bytes a run of `n` data bytes takes as sub-blocks: the bytes, one
+// length byte per 255 of them, and the terminating zero.
+fn sub_block_bytes(n: Int) -> Int
+    var chunks = n / 255
+    if n % 255 != 0
+        chunks = chunks + 1
+    n + chunks + 1
+
+// The bytes the loop extension takes, or none when the stream carries
+// no extension at all.
+fn loop_bound(l: GifLoop) -> Int
+    match l
+        GifLoopAbsent => 0
+        _             => LOOP_EXTENSION_BYTES
+
+// ── The public face ──────────────────────────────────────────────────
+
 // The ordinary options: 256 colours, Floyd–Steinberg dithering, no
 // interlace, no loop extension, no comment.
 //
@@ -68,7 +338,8 @@ pub struct GifWriter
 //     println("${gifwrite.default_options().max_colors}")   // 256
 // ```
 pub fn default_options() -> GifWriteOptions []
-    todo("gif-nv.gifwrite.default_options")
+    GifWriteOptions { max_colors: 256, dither: GifDitherFloydSteinberg, interlace: false,
+                      loops: GifLoopAbsent, comment: "" }
 
 // The same options with a different colour ceiling.
 //
@@ -83,7 +354,8 @@ pub fn default_options() -> GifWriteOptions []
 //     println("${gifwrite.with_max_colors(gifwrite.default_options(), 64).max_colors}")
 // ```
 pub fn with_max_colors(o: GifWriteOptions, max_colors: Int) -> GifWriteOptions []
-    todo("gif-nv.gifwrite.with_max_colors")
+    GifWriteOptions { max_colors: max_colors, dither: o.dither, interlace: o.interlace,
+                      loops: o.loops, comment: o.comment }
 
 // The same options with a different dither.
 //
@@ -101,7 +373,8 @@ pub fn with_max_colors(o: GifWriteOptions, max_colors: Int) -> GifWriteOptions [
 //     println(gifpalette.dither_name(o.dither))   // ordered
 // ```
 pub fn with_dither(o: GifWriteOptions, d: GifDither) -> GifWriteOptions []
-    todo("gif-nv.gifwrite.with_dither")
+    GifWriteOptions { max_colors: o.max_colors, dither: d, interlace: o.interlace,
+                      loops: o.loops, comment: o.comment }
 
 // The same options with a loop count.
 //
@@ -114,7 +387,8 @@ pub fn with_dither(o: GifWriteOptions, d: GifDither) -> GifWriteOptions []
 //     println("${gifframe.plays_forever(o.loops)}")   // true
 // ```
 pub fn with_loop(o: GifWriteOptions, l: GifLoop) -> GifWriteOptions []
-    todo("gif-nv.gifwrite.with_loop")
+    GifWriteOptions { max_colors: o.max_colors, dither: o.dither, interlace: o.interlace,
+                      loops: l, comment: o.comment }
 
 // The same options with interlaced row order.
 //
@@ -125,7 +399,8 @@ pub fn with_loop(o: GifWriteOptions, l: GifLoop) -> GifWriteOptions []
 //     println("${gifwrite.with_interlace(gifwrite.default_options(), true).interlace}")
 // ```
 pub fn with_interlace(o: GifWriteOptions, interlace: Bool) -> GifWriteOptions []
-    todo("gif-nv.gifwrite.with_interlace")
+    GifWriteOptions { max_colors: o.max_colors, dither: o.dither, interlace: interlace,
+                      loops: o.loops, comment: o.comment }
 
 // The same options with a comment.
 //
@@ -136,7 +411,8 @@ pub fn with_interlace(o: GifWriteOptions, interlace: Bool) -> GifWriteOptions []
 //     println(gifwrite.with_comment(gifwrite.default_options(), "made here").comment)
 // ```
 pub fn with_comment(o: GifWriteOptions, comment: Str) -> GifWriteOptions []
-    todo("gif-nv.gifwrite.with_comment")
+    GifWriteOptions { max_colors: o.max_colors, dither: o.dither, interlace: o.interlace,
+                      loops: o.loops, comment: comment }
 
 // An encoder for a canvas.
 //
@@ -150,7 +426,7 @@ pub fn with_comment(o: GifWriteOptions, comment: Str) -> GifWriteOptions []
 //         Err(e) => println(e.message())
 // ```
 pub fn writer(s: GifScreen, o: GifWriteOptions) -> GifWriter []
-    todo("gif-nv.gifwrite.writer")
+    GifWriter { screen: s, options: o, frame_count: 0, started: false, finished: false }
 
 // The header, the logical screen descriptor, the global colour table
 // and the loop and comment extensions.
@@ -172,7 +448,11 @@ pub fn writer(s: GifScreen, o: GifWriteOptions) -> GifWriter []
 //                 Err(e)   => println(e.message())
 // ```
 pub fn begin(w: GifWriter) -> Result<(GifWriter, Bytes), GifFault> []
-    todo("gif-nv.gifwrite.begin")
+    if w.started
+        return Ok((w, bytes.zeros(0)))
+    let loops = loop_extension(w.options.loops)!
+    Ok((begun(w), bytes.concat([header_bytes(w), loops,
+                                comment_extension(w.options.comment)])))
 
 // A frame whose pixels are already palette indices.
 //
@@ -200,7 +480,23 @@ pub fn begin(w: GifWriter) -> Result<(GifWriter, Bytes), GifFault> []
 //                 Err(e)   => println(e.message())
 // ```
 pub fn add_frame(w: GifWriter, f: GifFrame) -> Result<(GifWriter, Bytes), GifFault> []
-    todo("gif-nv.gifwrite.add_frame")
+    if w.finished
+        return Ok((w, bytes.zeros(0)))
+    if bytes.len(f.indices) != f.width * f.height
+        return Err(GifPixelCountWrong(bytes.len(f.indices), f.width * f.height))
+    if not gifframe.fits_screen(w.screen, f)
+        return Err(GifFrameTooLarge(f.width, f.height, w.screen.width, w.screen.height))
+    match gifframe.palette_for(w.screen, f)
+        None    => Err(GifNoColorTable(0 - 1))
+        Some(p) =>
+            match off_table(f.indices, p)
+                Some(bad) => Err(GifIndexOutOfTable(0, bad, gifpalette.color_count(p)))
+                None      =>
+                    // Every palette is made by `palette_padded` or `median_cut`,
+                    // and neither can hold more than 256 colours, which is the
+                    // one thing `frame_bytes` can refuse.
+                    let out = frame_bytes(w, f, p)!
+                    Ok((counted(w), out))
 
 // A frame of true colour, quantised to a palette by median cut.
 //
@@ -228,7 +524,17 @@ pub fn add_frame(w: GifWriter, f: GifFrame) -> Result<(GifWriter, Bytes), GifFau
 // ```
 pub fn add_frame_rgb(w: GifWriter, left: Int, top: Int, width: Int, height: Int,
                      pixels: [Srgb8]) -> Result<(GifWriter, Bytes), GifFault> []
-    todo("gif-nv.gifwrite.add_frame_rgb")
+    if w.finished
+        return Ok((w, bytes.zeros(0)))
+    if list.len(pixels) != width * height
+        return Err(GifPixelCountWrong(list.len(pixels), width * height))
+    if not gifframe.fits_screen(w.screen,
+                                gifframe.frame(left, top, width, height, bytes.zeros(0)))
+        return Err(GifFrameTooLarge(width, height, w.screen.width, w.screen.height))
+    let p = gifpalette.median_cut(pixels, w.options.max_colors)!
+    let ix = gifpalette.quantize(pixels, p, width, w.options.dither)
+    add_frame(w, gifframe.with_local_palette(
+        gifframe.frame(left, top, width, height, ix), p))
 
 // The trailer byte, and the statement that the stream is complete.
 //
@@ -247,7 +553,9 @@ pub fn add_frame_rgb(w: GifWriter, left: Int, top: Int, width: Int, height: Int,
 //                 Err(e)    => println(e.message())
 // ```
 pub fn finish(w: GifWriter) -> Result<Bytes, GifFault> []
-    todo("gif-nv.gifwrite.finish")
+    if w.finished
+        return Ok(bytes.zeros(0))
+    Ok(bytes.u8(BLOCK_TRAILER))
 
 // A single still image, from indices and a palette, as a whole file.
 //
@@ -266,7 +574,8 @@ pub fn finish(w: GifWriter) -> Result<Bytes, GifFault> []
 // ```
 pub fn encode_indexed(width: Int, height: Int, indices: Bytes, p: GifPalette,
                       o: GifWriteOptions) -> Result<Bytes, GifFault> []
-    todo("gif-nv.gifwrite.encode_indexed")
+    let s = gifframe.screen(width, height)!
+    still_bytes(gifframe.with_global_palette(s, p), width, height, indices, o)
 
 // A single still image, from true colour, as a whole file.
 //
@@ -284,7 +593,9 @@ pub fn encode_indexed(width: Int, height: Int, indices: Bytes, p: GifPalette,
 // ```
 pub fn encode_rgb(width: Int, height: Int, pixels: [Srgb8],
                   o: GifWriteOptions) -> Result<Bytes, GifFault> []
-    todo("gif-nv.gifwrite.encode_rgb")
+    let p = gifpalette.median_cut(pixels, o.max_colors)!
+    let ix = gifpalette.quantize(pixels, p, width, o.dither)
+    encode_indexed(width, height, ix, p, o)
 
 // An animation, from true-colour frames, with ONE palette shared by
 // every frame.
@@ -309,7 +620,13 @@ pub fn encode_rgb(width: Int, height: Int, pixels: [Srgb8],
 // ```
 pub fn encode_animation(width: Int, height: Int, frames: [[Srgb8]], delays_cs: [Int],
                         o: GifWriteOptions) -> Result<Bytes, GifFault> []
-    todo("gif-nv.gifwrite.encode_animation")
+    let p = gifpalette.median_cut_shared(frames, o.max_colors)!
+    let s = gifframe.screen(width, height)!
+    let head = begin(writer(gifframe.with_global_palette(s, p), o))!
+    let body = timed_frames(head.0, frames, delays_cs, width, height, p, o.dither)!
+    // `finish` has no refusing path: both its branches answer `Ok`.
+    let tail = finish(body.0)!
+    Ok(bytes.concat([head.1, body.1, tail]))
 
 // How many bytes a stream would take, without writing it.
 //
@@ -329,4 +646,19 @@ pub fn encode_animation(width: Int, height: Int, frames: [[Srgb8]], delays_cs: [
 // ```
 pub fn upper_bound_bytes(width: Int, height: Int, frame_count: Int, p: GifPalette,
                          o: GifWriteOptions) -> Int []
-    todo("gif-nv.gifwrite.upper_bound_bytes")
+    // The signature, the logical screen descriptor and the colour
+    // table the header carries.
+    var total = 13 + 3 * gifpalette.color_count(p)
+    total = total + loop_bound(o.loops)
+    if o.comment != ""
+        total = total + 2 + sub_block_bytes(bytes.len(bytes.from_str(o.comment)))
+    // Each frame: the separator, the descriptor, the code size, the
+    // graphic control extension a frame with a delay or a disposal
+    // carries, and the sub-blocks, with LZW's worst case of a
+    // twelve-bit code per pixel and a clear and an end code on either
+    // side of them.
+    let worst = LZW_WIDEST_CODE * width * height / 8 + 2
+    let per_frame = 11 + CONTROL_EXTENSION_BYTES + sub_block_bytes(worst)
+    total = total + frame_count * per_frame
+    // The trailer.
+    total + 1

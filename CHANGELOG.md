@@ -5,6 +5,111 @@ All notable changes to gif-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## Unreleased
+
+### Fixed
+
+- A stream of many small sub-blocks is read in one pass over the buffer instead of copying the rest of the buffer once per sub-block.
+
+- An image block that declares more pixels than the reader's ceiling is refused, and the LZW decoder sizes its output buffer from the bytes fed rather than from the declared pixel count.
+
+### Changed
+
+- Encoder and decoder error paths propagate with `!` instead of re-wrapping each `Err`, and the median-cut box choice, the nearest-colour search and the index check hold "none yet" as optionals instead of `-1`; no public signature or result changes.
+
+## [0.1.0] — 2026-10-13
+
+**The bodies.** Every `todo()` under `src/` is replaced by a real one.
+The published signatures, the effect rows and the doc comments are
+what they were; the four suites the interface release shipped pass
+unaltered, and the package no longer says it is unimplemented
+anywhere.
+
+`gifread` is a reader you hand bytes to: `feed` answers the events
+those bytes completed, `finish` is the statement that there are none
+to come, and `GifTruncated` still comes from `finish` alone.
+`gifwrite`'s `begin`, `add_frame` and `finish` answer bytes the caller
+puts wherever bytes go. Both are values, and neither reads nor writes.
+`giflzw`'s decoder and encoder are state machines, so a caller can
+stop between two sub-blocks and hand the state on. `gifpalette` builds
+tables by median cut (Heckbert, 1982) and quantises with Floyd–
+Steinberg, ordered (Bayer 4x4) or no dither at all.
+
+The suites are five files under `tests/` and 64 `@test` functions
+between them, all green: `novo test tests` answers `5 module(s) under
+tests — 5 passed, 0 failed`, `novo test --isolate` answers `10`, `8`,
+`9`, `7` and `30` passed with 0 failed for the files on their own, and
+no run leaks.  The fifth, `tests/gif_edge_tests.nv`, is this release's
+own — the shapes the four shipped suites leave untested, from a
+truncated sub-block run to a code past the widest entry the table
+could hold; the four the interface release shipped are unaltered but
+for their now-false "RED ON PURPOSE" header paragraph.  Every line
+under `src/` is covered by one of them or excused by a `cov: skip`
+marker: the publish's own dry run measures 97% of 1051 instrumented
+line(s) under `src/`, over the five suites, with 20 region(s) excused.
+The lines no test can reach are the guards and fall-throughs a caller
+has already established — a `byte_at` `None` arm whose callers
+bound-check first, the decoder `None` arms no `read_descriptor` can
+leave, an LZW underrun arm `pump` never raises beside the `_` that
+only keeps the match total, and the `finish` arms with no refusing
+path because both of `finish`'s branches answer `Ok` — and each
+carries the marker and its reason in place.
+
+### Added
+
+- `GifFault.GifCanvasTooLarge(offset, width, height, limit)` — a
+  logical screen descriptor that declares a canvas below one pixel in
+  either direction, or one past the `max_pixels` ceiling. The two
+  two-byte fields multiply to four thousand million, so this is the
+  refusal that stops a thirteen-byte header asking for a buffer no
+  machine has; it is read before any allocation. The interface
+  release's `default_options` doc comment promised the ceiling but
+  named no fault for it.
+- `GifFault.GifTooManyFrames(offset, given, limit)` — the same for
+  `max_frames`. A GIF has no frame count in its header and a small
+  file holds a great many one-pixel frames, so the ceiling is checked
+  as each frame is decoded.
+
+Both are public enum arms, so an exhaustive `match` on `GifFault` in a
+consumer needs a new arm; nothing else in the interface moved.
+`giffault` now carries eighteen refusals rather than sixteen, and
+`offset_of` and `code` answer for both.
+
+### Known
+
+- **An LZW refusal's offset counts compressed bytes, not file bytes.**
+  A sub-block run stores a length byte before every 255 bytes of
+  payload, and those framing bytes are not counted, so the offset is
+  the image's data start plus the compressed bytes fed. It is exact
+  for a single-sub-block image and drifts by one byte per 255 in a
+  larger one. `gifread.shift_offset` is where that is decided and
+  says so; the alternative — threading a sub-block cursor through the
+  LZW decoder — would put the framing in a module that is otherwise
+  about codes.
+- **`max_colors` rounds up to the next legal table size.** Section 18
+  stores a table's size as a three-bit exponent, so only eight sizes
+  exist; `median_cut` builds `next_table_size(wanted)`, which is how a
+  request for 3 colours answers a four-entry palette that may use all
+  four. It is the format's rule and not a defect, but the option is a
+  ceiling that moves up rather than an exact count.
+- **A delay list shorter than the frame list is read as zero.** A
+  frame's delay comes from `delays_cs[i]`, and an index past the end
+  is 0 hundredths of a second rather than a refusal. Both a missing
+  delay and a delay of 0 are written as a Graphic Control Extension
+  saying 0, which is the same file a caller would get by asking for
+  it.
+- **The encoder's misuse is a no-op, not a refusal.** `begin` on a
+  writer that has already begun answers the empty `Bytes` and the
+  writer unchanged, and `add_frame`, `add_frame_rgb` and `finish` on
+  one that has already been finished do the same; the caller sees
+  zero bytes rather than a fault. `finish` answers only `Bytes` by
+  its published signature, so a caller that ignores the answer and
+  finishes twice writes two trailer bytes — the guard is on the
+  writer, and a caller that threads the writer cannot reach it.
+- **`gifread` reports what a frame's bytes say, and nothing more.**
+  Compositing the disposal methods, honouring the transparent index
+  and converting the palette are the caller's, as the README says.
+
 ## 0.0.2 — 2026-09-28
 
 The dependency ranges move to the dependencies' current releases.  A

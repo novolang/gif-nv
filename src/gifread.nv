@@ -36,6 +36,12 @@
 // pixels, so a caller that only wants to know what is in a file — how
 // many frames, what size, how long — never pays for the pixels at all.
 
+use gifframe
+use giflzw
+use gifpalette
+use srgb
+use giffault
+
 // How strict a decoder is about the things the specification permits
 // and real files get wrong.
 //
@@ -104,6 +110,650 @@ pub struct GifReader
     frame_count: Int
     // Whether the trailer has been seen.
     finished: Bool
+    // Where in the block structure the reader stands: the header, a
+    // block label, a run of sub-blocks, or past the trailer.  One of
+    // the four `PHASE_*` constants, which the reader owns and a caller
+    // never sets.
+    phase: Int
+    // The bytes fed in that have not been consumed.  `offset` counts
+    // them when they arrive, so the stream position of this buffer's
+    // first byte is `offset - bytes.len(buf)`.
+    buf: Bytes
+    // The logical screen's size, once the header has been read.
+    width: Int
+    height: Int
+    // The global colour table, when the file has one.
+    table: ?GifPalette
+    // The background colour index and the aspect ratio the header
+    // declares.  Reported rather than used: a frame carries its own
+    // pixels whatever these say.
+    background_index: Int
+    aspect_ratio: Int
+    // Where the block being read starts in the stream.
+    block_at: Int
+    // What the run of sub-blocks being consumed belongs to: one of the
+    // five `CAP_*` constants.
+    capture: Int
+    // The payloads of that run, before they are joined.
+    chunks: [Bytes]
+    // An image block's fixed part: its descriptor, its local colour
+    // table, and the LZW minimum code size.  Kept as bytes because the
+    // frame is parsed from it more than once.
+    image_head: Bytes
+    // The LZW decoder of the image being decoded.  It is created when
+    // the image's first payload arrives, so an image that carries no
+    // payload at all is the one case that still answers `None` at its
+    // terminator.
+    decoder: ?GifLzwDecoder
+    // The Graphic Control Extension's fields, which apply to the next
+    // image block and are cleared once that frame has been decoded.
+    gce_delay: Int
+    gce_disposal: Int
+    gce_transparent: Int
+    gce_user: Bool
+
+// ── The reader's private state machine ───────────────────────────────
+
+// Where the reader stands in the block structure.
+const PHASE_HEADER = 0
+const PHASE_BLOCK = 1
+const PHASE_SUB = 2
+const PHASE_DONE = 3
+
+// What a run of sub-blocks belongs to: an image's pixels, a Graphic
+// Control Extension, a comment, an application extension, or an
+// extension whose payload is being skipped.
+const CAP_NONE = 0
+const CAP_IMAGE = 1
+const CAP_GCE = 2
+const CAP_COMMENT = 3
+const CAP_APPLICATION = 4
+const CAP_SKIP = 5
+
+// The canvas and frame ceilings the default options carry.
+const DEFAULT_MAX_PIXELS = 67108864
+const DEFAULT_MAX_FRAMES = 4096
+
+// One turn of the reader's loop.
+enum ReadStep
+    // The reader consumed something, and these events came out of it.
+    ReadMore(r: GifReader, events: [GifEvent])
+    // The bytes so far complete nothing.  `at` is where the open unit
+    // starts and `want` is how many bytes it needs in all, which is
+    // what `finish` turns into `GifTruncated`.
+    ReadWant(r: GifReader, at: Int, want: Int)
+    // The stream was refused.
+    ReadNo(why: GifFault)
+    // The trailer has been read; nothing after it is read.
+    ReadStop(r: GifReader)
+
+// The reader the next bytes arrive at.  Only `feed` uses this: bytes
+// being consumed leave `offset` alone, and only bytes arriving move
+// it.
+fn with_buffer(r: GifReader, buf: Bytes, offset: Int) -> GifReader
+    GifReader { options: r.options, offset: offset, frame_count: r.frame_count,
+                finished: r.finished, phase: r.phase, buf: buf, width: r.width,
+                height: r.height, table: r.table, background_index: r.background_index,
+                aspect_ratio: r.aspect_ratio, block_at: r.block_at, capture: r.capture,
+                chunks: r.chunks, image_head: r.image_head, decoder: r.decoder,
+                gce_delay: r.gce_delay, gce_disposal: r.gce_disposal,
+                gce_transparent: r.gce_transparent, gce_user: r.gce_user }
+
+// The reader standing somewhere else with a different buffer, and
+// keeping whatever it was decoding.
+fn at_rest(r: GifReader, buf: Bytes, at: Int, phase: Int, capture: Int) -> GifReader
+    GifReader { options: r.options, offset: r.offset, frame_count: r.frame_count,
+                finished: r.finished, phase: phase, buf: buf, width: r.width,
+                height: r.height, table: r.table, background_index: r.background_index,
+                aspect_ratio: r.aspect_ratio, block_at: at, capture: capture,
+                chunks: r.chunks, image_head: r.image_head, decoder: r.decoder,
+                gce_delay: r.gce_delay, gce_disposal: r.gce_disposal,
+                gce_transparent: r.gce_transparent, gce_user: r.gce_user }
+
+// The same reader with more payload gathered and a different decoding
+// state, which is what one sub-block's payload leaves behind.
+fn with_gathered(r: GifReader, buf: Bytes, chunks: [Bytes], decoder: ?GifLzwDecoder) -> GifReader
+    GifReader { options: r.options, offset: r.offset, frame_count: r.frame_count,
+                finished: r.finished, phase: r.phase, buf: buf, width: r.width,
+                height: r.height, table: r.table, background_index: r.background_index,
+                aspect_ratio: r.aspect_ratio, block_at: r.block_at, capture: r.capture,
+                chunks: chunks, image_head: r.image_head, decoder: decoder,
+                gce_delay: r.gce_delay, gce_disposal: r.gce_disposal,
+                gce_transparent: r.gce_transparent, gce_user: r.gce_user }
+
+// The reader about to consume an extension's sub-blocks.
+fn begin_sub_blocks(r: GifReader, buf: Bytes, at: Int, capture: Int) -> GifReader
+    GifReader { options: r.options, offset: r.offset, frame_count: r.frame_count,
+                finished: r.finished, phase: PHASE_SUB, buf: buf, width: r.width,
+                height: r.height, table: r.table, background_index: r.background_index,
+                aspect_ratio: r.aspect_ratio, block_at: at, capture: capture,
+                chunks: [], image_head: bytes.zeros(0), decoder: None,
+                gce_delay: r.gce_delay, gce_disposal: r.gce_disposal,
+                gce_transparent: r.gce_transparent, gce_user: r.gce_user }
+
+// The reader about to consume an image's sub-blocks, with the image's
+// fixed part and a decoder holding the frame's expected pixel count.
+fn begin_image(r: GifReader, buf: Bytes, at: Int, head: Bytes, d: GifLzwDecoder) -> GifReader
+    GifReader { options: r.options, offset: r.offset, frame_count: r.frame_count,
+                finished: r.finished, phase: PHASE_SUB, buf: buf, width: r.width,
+                height: r.height, table: r.table, background_index: r.background_index,
+                aspect_ratio: r.aspect_ratio, block_at: at, capture: CAP_IMAGE,
+                chunks: [], image_head: head, decoder: Some(d),
+                gce_delay: r.gce_delay, gce_disposal: r.gce_disposal,
+                gce_transparent: r.gce_transparent, gce_user: r.gce_user }
+
+// The reader past the header, with the screen it read.
+fn with_screen(r: GifReader, buf: Bytes, at: Int, width: Int, height: Int, table: ?GifPalette,
+               background: Int, aspect: Int) -> GifReader
+    GifReader { options: r.options, offset: r.offset, frame_count: r.frame_count,
+                finished: r.finished, phase: PHASE_BLOCK, buf: buf, width: width,
+                height: height, table: table, background_index: background,
+                aspect_ratio: aspect, block_at: at, capture: CAP_NONE,
+                chunks: r.chunks, image_head: r.image_head, decoder: r.decoder,
+                gce_delay: r.gce_delay, gce_disposal: r.gce_disposal,
+                gce_transparent: r.gce_transparent, gce_user: r.gce_user }
+
+// The reader past a Graphic Control Extension, with its four fields.
+fn with_gce(r: GifReader, buf: Bytes, at: Int, delay: Int, disposal: Int, transparent: Int,
+            user: Bool) -> GifReader
+    GifReader { options: r.options, offset: r.offset, frame_count: r.frame_count,
+                finished: r.finished, phase: PHASE_BLOCK, buf: buf, width: r.width,
+                height: r.height, table: r.table, background_index: r.background_index,
+                aspect_ratio: r.aspect_ratio, block_at: at, capture: CAP_NONE,
+                chunks: r.chunks, image_head: r.image_head, decoder: r.decoder,
+                gce_delay: delay, gce_disposal: disposal, gce_transparent: transparent,
+                gce_user: user }
+
+// The reader past an image, with the frame counted and everything the
+// image needed given back.
+fn closed_image(r: GifReader, buf: Bytes, at: Int) -> GifReader
+    GifReader { options: r.options, offset: r.offset, frame_count: r.frame_count + 1,
+                finished: r.finished, phase: PHASE_BLOCK, buf: buf, width: r.width,
+                height: r.height, table: r.table, background_index: r.background_index,
+                aspect_ratio: r.aspect_ratio, block_at: at, capture: CAP_NONE,
+                chunks: [], image_head: bytes.zeros(0), decoder: None,
+                gce_delay: 0, gce_disposal: 0, gce_transparent: 0 - 1,
+                gce_user: false }
+
+// The reader past the trailer.
+fn at_end(r: GifReader, buf: Bytes) -> GifReader
+    GifReader { options: r.options, offset: r.offset, frame_count: r.frame_count,
+                finished: true, phase: PHASE_DONE, buf: buf, width: r.width,
+                height: r.height, table: r.table, background_index: r.background_index,
+                aspect_ratio: r.aspect_ratio, block_at: r.block_at, capture: CAP_NONE,
+                chunks: r.chunks, image_head: r.image_head, decoder: r.decoder,
+                gce_delay: r.gce_delay, gce_disposal: r.gce_disposal,
+                gce_transparent: r.gce_transparent, gce_user: r.gce_user }
+
+// ── Reading the stream ───────────────────────────────────────────────
+
+// The stream position of the first byte the reader has not consumed.
+fn here(r: GifReader) -> Int
+    r.offset - bytes.len(r.buf)
+
+// The byte at an offset within a buffer.  Callers bound-check first;
+// `-1` is what an offset the caller got wrong leaves behind.
+fn byte_at(b: Bytes, i: Int) -> Int
+    match bytes.byte_at(b, i)
+        Some(v) => v
+        // cov: skip — callers bound-check first, as the comment above says:
+        // `-1` is what an offset this function got wrong leaves behind.
+        None    => 0 - 1
+
+// The little-endian sixteen-bit value at an offset within a buffer,
+// which is every multi-byte field a GIF stores.
+fn u16_at(b: Bytes, i: Int) -> Int
+    byte_at(b, i) + 256 * byte_at(b, i + 1)
+
+// Whether these bytes begin `GIF87a` or `GIF89a`.
+fn is_signature(b: Bytes) -> Bool
+    if bytes.len(b) < 6
+        return false
+    if byte_at(b, 0) != 0x47 or byte_at(b, 1) != 0x49 or byte_at(b, 2) != 0x46
+        return false
+    if byte_at(b, 3) != 0x38
+        return false
+    if byte_at(b, 4) != 0x39 and byte_at(b, 4) != 0x37
+        return false
+    byte_at(b, 5) == 0x61
+
+// How many entries a packed colour-table byte declares, or zero when
+// its top bit says there is no table at all.
+fn table_entries_of(packed: Int) -> Int
+    if (packed & 0x80) == 0
+        return 0
+    1 << ((packed & 0x07) + 1)
+
+// A colour table, from the three-byte RGB entries a file stores.  The
+// count is always one of the eight sizes the format expresses, which
+// is why this cannot fail.
+fn palette_of(raw: Bytes, first: Int, count: Int) -> GifPalette
+    var colors: [Srgb8] = []
+    var i = 0
+    while i < count
+        list.push(colors, srgb.rgb8(byte_at(raw, first + 3 * i),
+                                    byte_at(raw, first + 3 * i + 1),
+                                    byte_at(raw, first + 3 * i + 2)))
+        i = i + 1
+    gifpalette.palette_padded(colors)
+
+// A frame with every field a stream supplies, and the indices the
+// caller has so far — empty for `GifFrameStarted`.
+fn frame_of(r: GifReader, head: Bytes, indices: Bytes) -> GifFrame
+    let packed = byte_at(head, 9)
+    var local: ?GifPalette = None
+    let entries = table_entries_of(packed)
+    if entries > 0
+        local = Some(palette_of(head, 10, entries))
+    var transparent: ?Int = None
+    if r.gce_transparent >= 0
+        transparent = Some(r.gce_transparent)
+    GifFrame { left: u16_at(head, 1), top: u16_at(head, 3),
+               width: u16_at(head, 5), height: u16_at(head, 7),
+               local_palette: local, interlaced: (packed & 0x40) != 0,
+               transparent_index: transparent, delay_cs: r.gce_delay,
+               disposal: gifframe.disposal_from_code(r.gce_disposal),
+               user_input: r.gce_user, indices: indices }
+
+// An image's pixel count, from its descriptor.
+fn pixels_of(head: Bytes) -> Int
+    u16_at(head, 5) * u16_at(head, 7)
+
+// An image's LZW minimum code size, which is the last byte of its
+// fixed part.
+fn code_size_of_image(head: Bytes) -> Int
+    byte_at(head, bytes.len(head) - 1)
+
+// Where an image's compressed data starts in the stream.
+fn data_at(r: GifReader) -> Int
+    r.block_at + bytes.len(r.image_head)
+
+// A refusal about the stream inside an image, moved from an offset
+// within the compressed data to one within the file.  The sub-block
+// framing bytes between the payloads are not counted, which is why an
+// LZW offset is the image's data start plus the compressed bytes fed.
+fn shift_offset(f: GifFault, start: Int) -> GifFault
+    match f
+        GifLzwBadCode(at, code)       => GifLzwBadCode(at + start, code)
+        GifLzwOverrun(at, has, want)  => GifLzwOverrun(at + start, has, want)
+        // cov: skip — `pump` raises a bad code or an overrun, never a short
+        // one: an underrun is not this decoder's shape.
+        GifLzwUnderrun(at, has, want) => GifLzwUnderrun(at + start, has, want)
+        // cov: skip — the three arms above are the whole of what `pump` raises,
+        // so `_` is only here to keep the match total.
+        _                             => f
+
+// The colour table that applies to the image being decoded: its own if
+// it has one, the screen's global table otherwise.
+fn table_of(r: GifReader) -> Result<GifPalette, GifFault>
+    let entries = table_entries_of(byte_at(r.image_head, 9))
+    if entries > 0
+        return Ok(palette_of(r.image_head, 10, entries))
+    match r.table
+        Some(p) => Ok(p)
+        None    => Err(GifNoColorTable(r.block_at))
+
+// Whether an index names a colour in a table.
+fn in_table(p: GifPalette, v: Int) -> Bool
+    match gifpalette.color_at(p, v)
+        Some(_) => true
+        None    => false
+
+// The stored rows put back into the order the canvas wants.  An
+// interlaced frame arrives in the four passes `interlace_row_order`
+// lists, so stored row `i` is the canvas row that function names.
+fn deinterlace(stored: Bytes, width: Int, height: Int) -> Bytes
+    let order = gifframe.interlace_row_order(height)
+    var out = bytes.zeros(width * height)
+    for i in 0..height
+        let to = list.get(order, i)
+        bytes.copy_into(out, to * width, stored, i * width, width)
+    out
+
+// A frame's pixels checked against the table that applies to it.
+fn check_indices(pixels: Bytes, p: GifPalette, at: Int) -> Result<Bytes, GifFault>
+    var bad: ?Int = None
+    var i = 0
+    while i < bytes.len(pixels) and bad == None
+        if not in_table(p, byte_at(pixels, i))
+            bad = Some(i)
+        i = i + 1
+    match bad
+        Some(b) => Err(GifIndexOutOfTable(at, byte_at(pixels, b), gifpalette.color_count(p)))
+        None    => Ok(bytes.clone(pixels))
+
+// A finished image's pixels: gathered, de-interlaced, and checked.
+fn ready_image(r: GifReader, at: Int) -> Result<Bytes, GifFault>
+    match r.decoder
+        None    =>
+            // No payload arrived before the terminator, so the frame
+            // has none of its pixels.
+            // cov: skip — the same: `read_descriptor` always makes the decoder,
+            // so a pending image with none is unreachable.
+            Err(GifLzwUnderrun(data_at(r), 0, pixels_of(r.image_head)))
+        Some(d) =>
+            if giflzw.pixels_remaining(d) > 0
+                Err(GifLzwUnderrun(data_at(r) + d.at, d.produced, d.expected))
+            else
+                tighten(r, bytes.concat(r.chunks), at)
+
+// The gathered pixels with the rows and the indices made right.
+fn tighten(r: GifReader, raw: Bytes, at: Int) -> Result<Bytes, GifFault>
+    var pixels = bytes.clone(raw)
+    if (byte_at(r.image_head, 9) & 0x40) != 0
+        pixels = deinterlace(raw, u16_at(r.image_head, 5), u16_at(r.image_head, 7))
+    check_indices(pixels, table_of(r)!, at)
+
+// ── The turns of the loop ────────────────────────────────────────────
+
+// The header: the signature first, because six bytes are enough to
+// tell a GIF from everything else, and then the thirteen-byte screen
+// descriptor and the global colour table.
+fn read_header(r: GifReader) -> ReadStep
+    let at = here(r)
+    if bytes.len(r.buf) < 6
+        return ReadWant(r, at, at + 6)
+    if not is_signature(r.buf)
+        return ReadNo(GifBadSignature(at))
+    if bytes.len(r.buf) < 13
+        return ReadWant(r, at, at + 13)
+    let width = u16_at(r.buf, 6)
+    let height = u16_at(r.buf, 8)
+    let packed = byte_at(r.buf, 10)
+    let entries = table_entries_of(packed)
+    if width < 1 or height < 1 or width * height > r.options.max_pixels
+        return ReadNo(GifCanvasTooLarge(at, width, height, r.options.max_pixels))
+    let need = 13 + 3 * entries
+    if bytes.len(r.buf) < need
+        return ReadWant(r, at, at + need)
+    var table: ?GifPalette = None
+    if entries > 0
+        table = Some(palette_of(r.buf, 13, entries))
+    let background = byte_at(r.buf, 11)
+    let aspect = byte_at(r.buf, 12)
+    let screen = GifScreen { width: width, height: height, global_palette: table,
+                             background_index: background, aspect_ratio: aspect }
+    ReadMore(with_screen(r, bytes.slice(r.buf, need, bytes.len(r.buf)), at + need,
+                         width, height, table, background, aspect),
+             [GifScreenRead(screen)])
+
+// A block label: an image descriptor, an extension, or the trailer.
+fn read_block(r: GifReader) -> ReadStep
+    let at = here(r)
+    if bytes.len(r.buf) < 1
+        return ReadWant(r, at, at + 1)
+    let label = byte_at(r.buf, 0)
+    if label == 0x2C
+        return read_descriptor(r, at)
+    if label == 0x21
+        return read_extension(r, at)
+    if label == 0x3B
+        return ReadMore(at_end(r, bytes.slice(r.buf, 1, bytes.len(r.buf))), [GifTrailer])
+    ReadNo(GifUnknownBlock(at, label))
+
+// An image descriptor, its local colour table if it has one, and the
+// LZW minimum code size — everything but the pixels, which is what
+// makes `GifFrameStarted` cheap.
+fn read_descriptor(r: GifReader, at: Int) -> ReadStep
+    if bytes.len(r.buf) < 10
+        return ReadWant(r, at, at + 10)
+    let head_size = 11 + 3 * table_entries_of(byte_at(r.buf, 9))
+    if bytes.len(r.buf) < head_size
+        return ReadWant(r, at, at + head_size)
+    if r.frame_count >= r.options.max_frames
+        return ReadNo(GifTooManyFrames(at, r.frame_count, r.options.max_frames))
+    let head = bytes.slice(r.buf, 0, head_size)
+    let frame = frame_of(r, head, bytes.zeros(0))
+    // A frame is held to the same pixel ceiling as the canvas.
+    if pixels_of(head) > r.options.max_pixels
+        return ReadNo(GifCanvasTooLarge(at, frame.width, frame.height, r.options.max_pixels))
+    if r.options.strict
+        let screen = GifScreen { width: r.width, height: r.height, global_palette: r.table,
+                                 background_index: r.background_index,
+                                 aspect_ratio: r.aspect_ratio }
+        if not gifframe.fits_screen(screen, frame)
+            return ReadNo(GifFrameOutsideScreen(at))
+    let code_size = code_size_of_image(head)
+    match giflzw.decoder(code_size, pixels_of(head))
+        Err(_) => ReadNo(GifBadCodeSize(at + head_size - 1, code_size))
+        Ok(d)  =>
+            ReadMore(begin_image(r, bytes.slice(r.buf, head_size, bytes.len(r.buf)),
+                                 at, head, d),
+                     [GifFrameStarted(frame)])
+
+// An extension's label, which decides what its sub-blocks are for.
+fn read_extension(r: GifReader, at: Int) -> ReadStep
+    if bytes.len(r.buf) < 2
+        return ReadWant(r, at, at + 2)
+    let label = byte_at(r.buf, 1)
+    let rest = bytes.slice(r.buf, 2, bytes.len(r.buf))
+    if label == 0xF9
+        return ReadMore(begin_sub_blocks(r, rest, at, CAP_GCE), [])
+    if label == 0xFE
+        return ReadMore(begin_sub_blocks(r, rest, at, CAP_COMMENT), [])
+    if label == 0xFF
+        return ReadMore(begin_sub_blocks(r, rest, at, CAP_APPLICATION), [])
+    if r.options.strict
+        return ReadNo(GifUnknownExtension(at, label))
+    ReadMore(begin_sub_blocks(r, rest, at, CAP_SKIP), [])
+
+// One sub-block.  A length byte is read, its payload is gathered or
+// decoded, and a zero-length one ends the run.
+fn read_sub_blocks(r: GifReader) -> ReadStep
+    let at = here(r)
+    if bytes.len(r.buf) < 1
+        return ReadWant(r, at, at + 1)
+    let n = byte_at(r.buf, 0)
+    if n == 0
+        return close_capture(r, bytes.slice(r.buf, 1, bytes.len(r.buf)), at)
+    if bytes.len(r.buf) < n + 1
+        return ReadWant(r, at, at + n + 1)
+    gather_sub_blocks(r)
+
+// Every whole sub-block the buffer holds, taken in one turn.  Taking one
+// sub-block at a time would copy the rest of the buffer once per
+// sub-block, which is quadratic in a buffer of many small ones.  The
+// first sub-block is whole and non-empty.
+fn gather_sub_blocks(r: GifReader) -> ReadStep
+    let buf = r.buf
+    let total = bytes.len(buf)
+    var chunks = list.clone(r.chunks)
+    var decoder = r.decoder
+    var pos = 0
+    var going = true
+    while going and pos < total
+        let n = byte_at(buf, pos)
+        if n == 0 or total < pos + n + 1
+            going = false
+        else
+            let payload = bytes.slice(buf, pos + 1, pos + n + 1)
+            pos = pos + n + 1
+            if r.capture == CAP_IMAGE
+                match decoder
+                    Some(d) =>
+                        match giflzw.feed(d, payload)
+                            Err(e)   =>
+                                return ReadNo(shift_offset(e, data_at(r)))
+                            Ok(step) =>
+                                decoder = Some(step.0)
+                                list.push(chunks, bytes.clone(step.1))
+                    // cov: skip — the caller sends an image here only with its decoder.
+                    None    => ()
+            elif r.capture != CAP_SKIP
+                list.push(chunks, bytes.clone(payload))
+    ReadMore(with_gathered(r, bytes.slice(buf, pos, total), chunks, decoder), [])
+
+// The zero-length sub-block that ends a run.  What happens next is
+// what the run was for.
+fn close_capture(r: GifReader, rest: Bytes, at: Int) -> ReadStep
+    if r.capture == CAP_IMAGE
+        return close_image(r, rest, at)
+    if r.capture == CAP_GCE
+        return close_gce(r, rest, at)
+    if r.capture == CAP_COMMENT
+        return ReadMore(at_rest(r, rest, at + 1, PHASE_BLOCK, CAP_NONE),
+                        [GifCommentRead(bytes.concat(r.chunks))])
+    if r.capture == CAP_APPLICATION
+        return close_application(r, rest, at)
+    ReadMore(at_rest(r, rest, at + 1, PHASE_BLOCK, CAP_NONE), [])
+
+// An image's end: its pixels are checked, and the frame is answered.
+fn close_image(r: GifReader, rest: Bytes, at: Int) -> ReadStep
+    match ready_image(r, at)
+        Err(e) => ReadNo(e)
+        Ok(px) =>
+            ReadMore(closed_image(r, rest, at + 1),
+                     [GifFrameDecoded(frame_of(r, r.image_head, px))])
+
+// A Graphic Control Extension's four bytes.  One that carries fewer
+// than four is not one, and is dropped.
+fn close_gce(r: GifReader, rest: Bytes, at: Int) -> ReadStep
+    let payload = bytes.concat(r.chunks)
+    var delay = 0
+    var disposal = 0
+    var transparent = 0 - 1
+    var user = false
+    if bytes.len(payload) >= 4
+        let packed = byte_at(payload, 0)
+        disposal = (packed >> 2) & 0x07
+        user = (packed & 0x02) != 0
+        delay = u16_at(payload, 1)
+        if (packed & 0x01) != 0
+            transparent = byte_at(payload, 3)
+    ReadMore(with_gce(r, rest, at + 1, delay, disposal, transparent, user), [])
+
+// An application extension: the NETSCAPE 2.0 loop count this decoder
+// knows, and everything else reported as it stands.
+fn close_application(r: GifReader, rest: Bytes, at: Int) -> ReadStep
+    let payload = bytes.concat(r.chunks)
+    if bytes.len(payload) < 11
+        if r.options.strict
+            return ReadNo(GifUnknownExtension(at, 0xFF))
+        return ReadMore(at_rest(r, rest, at + 1, PHASE_BLOCK, CAP_NONE), [])
+    let identifier = bytes.slice(payload, 0, 8)
+    let authentication = bytes.slice(payload, 8, 11)
+    let data = bytes.slice(payload, 11, bytes.len(payload))
+    if is_netscape(identifier, authentication)
+        return ReadMore(at_rest(r, rest, at + 1, PHASE_BLOCK, CAP_NONE),
+                        netscape_events(data))
+    ReadMore(at_rest(r, rest, at + 1, PHASE_BLOCK, CAP_NONE),
+             [GifApplicationRead(identifier, authentication, data)])
+
+// Whether an application extension is the NETSCAPE 2.0 one whose data
+// is a loop count.
+fn is_netscape(identifier: Bytes, authentication: Bytes) -> Bool
+    if bytes.len(identifier) != 8 or bytes.len(authentication) != 3
+        // cov: skip — the only caller slices exactly eight bytes of identifier
+        // and three of authentication out of a payload already known to be
+        // eleven or more, so the length test never says no.
+        return false
+    if byte_at(identifier, 0) != 0x4E or byte_at(identifier, 1) != 0x45
+        return false
+    if byte_at(identifier, 2) != 0x54 or byte_at(identifier, 3) != 0x53
+        return false
+    if byte_at(identifier, 4) != 0x43 or byte_at(identifier, 5) != 0x41
+        return false
+    if byte_at(identifier, 6) != 0x50 or byte_at(identifier, 7) != 0x45
+        return false
+    if byte_at(authentication, 0) != 0x32 or byte_at(authentication, 1) != 0x2E
+        return false
+    byte_at(authentication, 2) == 0x30
+
+// A NETSCAPE 2.0 extension's data as events.  The loop count is a
+// three-byte sub-block, `[1, low, high]`, and anything else in there
+// is not a loop count this decoder can honour.
+fn netscape_events(data: Bytes) -> [GifEvent]
+    if bytes.len(data) >= 3
+        if byte_at(data, 0) == 0x01
+            let count = byte_at(data, 1) + 256 * byte_at(data, 2)
+            match gifframe.loop_from_count(count)
+                Ok(l)  =>
+                    return [GifLoopRead(l)]
+                Err(_) =>
+                    // cov: skip — `count` is two bytes read as a sixteen-bit
+                    // field, so it is always 0..65535, and zero is
+                    // `loop_from_count`'s `GifLoopForever`, not a refusal.
+                    return []
+    []
+
+// ── The loop and the public face ─────────────────────────────────────
+
+// One turn of the loop, dispatched on where the reader stands.
+fn step_read(r: GifReader) -> ReadStep
+    if r.phase == PHASE_HEADER
+        return read_header(r)
+    if r.phase == PHASE_BLOCK
+        return read_block(r)
+    if r.phase == PHASE_SUB
+        return read_sub_blocks(r)
+    ReadStop(r)
+
+// Turns of the loop until the bytes run out, the stream is refused, or
+// the trailer is read.  The third answer is where the open unit starts
+// and how many bytes it needs in all — `finish` is what says so.
+fn drain(r: GifReader) -> Result<(GifReader, [GifEvent], ?(Int, Int)), GifFault>
+    var cur = r
+    var events: [GifEvent] = []
+    var waiting: ?(Int, Int) = None
+    var refused: ?GifFault = None
+    var going = true
+    while going
+        match step_read(cur)
+            ReadMore(next, out)      =>
+                cur = next
+                for e in out
+                    list.push(events, e)
+            ReadWant(next, at, want) =>
+                cur = next
+                waiting = Some((at, want))
+                going = false
+            ReadStop(next)           =>
+                cur = next
+                going = false
+            ReadNo(why)              =>
+                refused = Some(why)
+                going = false
+    match refused
+        Some(why) => Err(why)
+        None      => Ok((cur, events, waiting))
+
+// Bytes in, and the reader they leave behind.
+fn feed_more(r: GifReader, chunk: Bytes) -> Result<(GifReader, [GifEvent]), GifFault>
+    let staged = with_buffer(r, bytes.concat([r.buf, chunk]),
+                             r.offset + bytes.len(chunk))
+    let step = drain(staged)!
+    let next = step.0
+    let events = step.1
+    Ok((next, events))
+
+// The statement that there are no more bytes.
+fn finish_stream(r: GifReader) -> Result<[GifEvent], GifFault>
+    // The feed half already drained this reader and a finish adds no
+    // bytes: the same state gives the same step, so a finish can find a
+    // stream short, never wrong.
+    let step = drain(r)!
+    let events = step.1
+    match step.2
+        Some(w) => Err(GifTruncated(w.0, w.1))
+        None    => Ok(events)
+
+// The events of a feed and then the events of the finish that follows
+// it, in that order.  A one-shot decode owes the caller everything the
+// stream said, and most of it is said during the feed: only a block
+// left hanging when the bytes run out is answered by the finish.
+fn both_events(before: [GifEvent], after: [GifEvent]) -> [GifEvent]
+    var out = list.clone(before)
+    for e in after
+        // cov: skip — a finish carries no bytes, so it completes nothing the
+        // feed before it did not already report: `after` is always empty.
+        list.push(out, e)
+    out
+
+// A whole stream, fed and finished.
+fn decode_stream(raw: Bytes, o: GifReadOptions) -> Result<[GifEvent], GifFault>
+    let step = feed_more(reader(o), raw)!
+    let more = finish_stream(step.0)!
+    Ok(both_events(step.1, more))
 
 // The ordinary options: lenient, at most 64 million pixels of canvas,
 // at most 4096 frames.
@@ -115,7 +765,8 @@ pub struct GifReader
 //     println("${gifread.default_options().max_frames}")   // 4096
 // ```
 pub fn default_options() -> GifReadOptions []
-    todo("gif-nv.gifread.default_options")
+    GifReadOptions { strict: false, max_pixels: DEFAULT_MAX_PIXELS,
+                     max_frames: DEFAULT_MAX_FRAMES }
 
 // The strict options: every deviation the specification permits a
 // decoder to ignore is refused instead.
@@ -127,7 +778,8 @@ pub fn default_options() -> GifReadOptions []
 //     println("${gifread.strict_options().strict}")   // true
 // ```
 pub fn strict_options() -> GifReadOptions []
-    todo("gif-nv.gifread.strict_options")
+    GifReadOptions { strict: true, max_pixels: DEFAULT_MAX_PIXELS,
+                     max_frames: DEFAULT_MAX_FRAMES }
 
 // The same options with a different canvas ceiling.
 //
@@ -138,7 +790,7 @@ pub fn strict_options() -> GifReadOptions []
 //     println("${gifread.with_max_pixels(gifread.default_options(), 1000).max_pixels}")
 // ```
 pub fn with_max_pixels(o: GifReadOptions, max_pixels: Int) -> GifReadOptions []
-    todo("gif-nv.gifread.with_max_pixels")
+    GifReadOptions { strict: o.strict, max_pixels: max_pixels, max_frames: o.max_frames }
 
 // The same options with a different frame ceiling.
 //
@@ -149,7 +801,7 @@ pub fn with_max_pixels(o: GifReadOptions, max_pixels: Int) -> GifReadOptions []
 //     println("${gifread.with_max_frames(gifread.default_options(), 8).max_frames}")   // 8
 // ```
 pub fn with_max_frames(o: GifReadOptions, max_frames: Int) -> GifReadOptions []
-    todo("gif-nv.gifread.with_max_frames")
+    GifReadOptions { strict: o.strict, max_pixels: o.max_pixels, max_frames: max_frames }
 
 // A decoder that has been fed nothing.
 //
@@ -160,7 +812,12 @@ pub fn with_max_frames(o: GifReadOptions, max_frames: Int) -> GifReadOptions []
 //     println("${gifread.reader(gifread.default_options()).offset}")   // 0
 // ```
 pub fn reader(o: GifReadOptions) -> GifReader []
-    todo("gif-nv.gifread.reader")
+    GifReader { options: o, offset: 0, frame_count: 0, finished: false,
+                phase: PHASE_HEADER, buf: bytes.zeros(0), width: 0, height: 0,
+                table: None, background_index: 0, aspect_ratio: 0, block_at: 0,
+                capture: CAP_NONE, chunks: [], image_head: bytes.zeros(0),
+                decoder: None, gce_delay: 0, gce_disposal: 0, gce_transparent: 0 - 1,
+                gce_user: false }
 
 // Bytes in.  Answers the decoder's new state and every event those
 // bytes completed.
@@ -180,7 +837,7 @@ pub fn reader(o: GifReadOptions) -> GifReader []
 //         Err(e)   => println(e.message())
 // ```
 pub fn feed(r: GifReader, bytes: Bytes) -> Result<(GifReader, [GifEvent]), GifFault> []
-    todo("gif-nv.gifread.feed")
+    feed_more(r, bytes)
 
 // The statement that there are no more bytes.
 //
@@ -197,7 +854,7 @@ pub fn feed(r: GifReader, bytes: Bytes) -> Result<(GifReader, [GifEvent]), GifFa
 //         Err(e) => println(e.message())
 // ```
 pub fn finish(r: GifReader) -> Result<[GifEvent], GifFault> []
-    todo("gif-nv.gifread.finish")
+    finish_stream(r)
 
 // Whether the trailer has been seen.
 //
@@ -208,7 +865,7 @@ pub fn finish(r: GifReader) -> Result<[GifEvent], GifFault> []
 //     println("${gifread.is_complete(gifread.reader(gifread.default_options()))}")   // false
 // ```
 pub fn is_complete(r: GifReader) -> Bool []
-    todo("gif-nv.gifread.is_complete")
+    r.finished
 
 // The event's name: `"screen"`, `"loop"`, `"comment"`,
 // `"application"`, `"frame-started"`, `"frame"`, `"trailer"`.
@@ -220,7 +877,14 @@ pub fn is_complete(r: GifReader) -> Bool []
 //     println(gifread.event_name(GifTrailer))   // trailer
 // ```
 pub fn event_name(e: GifEvent) -> Str []
-    todo("gif-nv.gifread.event_name")
+    match e
+        GifScreenRead(_)            => "screen"
+        GifLoopRead(_)              => "loop"
+        GifCommentRead(_)           => "comment"
+        GifApplicationRead(_, _, _) => "application"
+        GifFrameStarted(_)          => "frame-started"
+        GifFrameDecoded(_)          => "frame"
+        GifTrailer                  => "trailer"
 
 // A whole stream decoded at once, for a caller that already holds
 // every byte.
@@ -236,7 +900,7 @@ pub fn event_name(e: GifEvent) -> Str []
 //         Err(e)     => println(e.message())
 // ```
 pub fn decode_all(bytes: Bytes, o: GifReadOptions) -> Result<[GifEvent], GifFault> []
-    todo("gif-nv.gifread.decode_all")
+    decode_stream(bytes, o)
 
 // Only the frames of a stream, for the ordinary case.
 //
@@ -251,7 +915,17 @@ pub fn decode_all(bytes: Bytes, o: GifReadOptions) -> Result<[GifEvent], GifFaul
 //         Err(e)     => println(e.message())
 // ```
 pub fn frames_of(bytes: Bytes, o: GifReadOptions) -> Result<[GifFrame], GifFault> []
-    todo("gif-nv.gifread.frames_of")
+    frames_in(bytes, o)
+
+// The frames of a whole stream, and nothing else.
+fn frames_in(raw: Bytes, o: GifReadOptions) -> Result<[GifFrame], GifFault>
+    let events = decode_stream(raw, o)!
+    var out: [GifFrame] = []
+    for e in events
+        match e
+            GifFrameDecoded(f) => list.push(out, f)
+            _                  => ()
+    Ok(out)
 
 // Whether these bytes begin `GIF87a` or `GIF89a`.
 //
@@ -267,7 +941,7 @@ pub fn frames_of(bytes: Bytes, o: GifReadOptions) -> Result<[GifFrame], GifFault
 //     println("${gifread.looks_like_gif(bytes.from_byte_list([0x47, 0x49, 0x46, 0x38, 0x39, 0x61]))}")   // true
 // ```
 pub fn looks_like_gif(bytes: Bytes) -> Bool []
-    todo("gif-nv.gifread.looks_like_gif")
+    is_signature(bytes)
 
 // The canvas size read from the first thirteen bytes, without
 // decoding anything else.
@@ -289,4 +963,13 @@ pub fn looks_like_gif(bytes: Bytes) -> Bool []
 //         None     => println("not enough bytes yet")
 // ```
 pub fn probe_size(bytes: Bytes) -> ?(Int, Int) []
-    todo("gif-nv.gifread.probe_size")
+    probe_size_of(bytes)
+
+// The canvas size in a header, for a parameter that cannot shadow the
+// module `probe_size` is written against.
+fn probe_size_of(b: Bytes) -> ?(Int, Int)
+    if not is_signature(b)
+        return None
+    if bytes.len(b) < 13
+        return None
+    Some((u16_at(b, 6), u16_at(b, 8)))

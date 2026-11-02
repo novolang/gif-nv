@@ -79,15 +79,73 @@ pub enum GifFault
     // A loop count outside the 0 to 65535 the NETSCAPE 2.0 extension's
     // two-byte field holds.
     GifLoopCountOutOfRange(given: Int)
+    // A logical screen descriptor whose canvas this decoder will not
+    // accept: below one pixel in either direction, or more than the
+    // pixel ceiling the options set.  A two-byte width and a two-byte
+    // height multiply to four thousand million, so this is the refusal
+    // that stops a header asking for a buffer no machine has.
+    GifCanvasTooLarge(offset: Int, width: Int, height: Int, limit: Int)
+    // The stream has more frames than the options permit.  A GIF has
+    // no frame count in its header, and a small file can hold a great
+    // many one-pixel frames.
+    GifTooManyFrames(offset: Int, given: Int, limit: Int)
+
+// The message for a canvas this decoder will not accept: one whose
+// dimensions are not a canvas at all, or one past the pixel ceiling.
+fn canvas_message(at: Int, width: Int, height: Int, limit: Int) -> Str
+    if width < 1 or height < 1
+        return "the logical screen descriptor declares a ${width} by ${height} canvas, at byte ${at}"
+    "a ${width} by ${height} canvas is more than the ${limit} pixels this decoder accepts, at byte ${at}"
 
 // `GifFault` is an `Error`, which is what lets `Result<T, GifFault>`
 // exist at all.
 impl Error for GifFault
     // The one-line message, naming the offset and the numbers.
     //
-    // Panics with `not implemented` until the bodies land.
+    // ```novo
+    // use giffault
+    //
+    // fn main() [io]
+    //     println(GifBadSignature(0).message())
+    // ```
     fn message(self) -> Str
-        todo("gif-nv.GifFault.message")
+        match self
+            GifBadSignature(at)                    =>
+                "the file starts with neither GIF87a nor GIF89a, at byte ${at}"
+            GifUnknownBlock(at, label)             =>
+                "block label ${label} is not an image descriptor, an extension or a trailer, at byte ${at}"
+            GifUnknownExtension(at, label)         =>
+                "extension label ${label} is not one this decoder knows, at byte ${at}"
+            GifTruncated(at, expected)             =>
+                "the stream ends inside a block that needs ${expected} bytes in all, at byte ${at}"
+            GifFrameOutsideScreen(at)              =>
+                "the image descriptor places the frame outside the logical screen, at byte ${at}"
+            GifIndexOutOfTable(at, index, size)    =>
+                "colour index ${index} is past the end of a ${size}-entry colour table, at byte ${at}"
+            GifNoColorTable(at)                    =>
+                "the frame has no local colour table and the stream has no global one, at byte ${at}"
+            GifBadTableSize(at, given)             =>
+                "a colour table of ${given} entries is not one of 2, 4, 8, 16, 32, 64, 128 or 256, at byte ${at}"
+            GifBadCodeSize(at, given)              =>
+                "the LZW minimum code size is ${given} rather than 2 to 12, at byte ${at}"
+            GifLzwBadCode(at, code)                =>
+                "LZW code ${code} is not in the table and is not the next code it would add, at byte ${at}"
+            GifLzwOverrun(at, produced, expected)  =>
+                "the LZW stream produces more than a frame of ${expected} pixels, ${produced} of them so far, at byte ${at}"
+            GifLzwUnderrun(at, produced, expected) =>
+                "the LZW stream ends after ${produced} of the frame's ${expected} pixels, at byte ${at}"
+            GifTooManyColors(wanted, limit)        =>
+                "the encoder was asked for ${wanted} colours and a GIF colour table holds ${limit}"
+            GifPixelCountWrong(given, expected)    =>
+                "the encoder got ${given} pixels where the frame's size gives ${expected}"
+            GifFrameTooLarge(w, h, cw, ch)         =>
+                "a ${w} by ${h} frame does not fit the ${cw} by ${ch} canvas"
+            GifLoopCountOutOfRange(given)          =>
+                "a loop count of ${given} is outside the 0 to 65535 the extension holds"
+            GifCanvasTooLarge(at, w, h, limit)     =>
+                canvas_message(at, w, h, limit)
+            GifTooManyFrames(at, given, limit)     =>
+                "the stream has decoded ${given} frames and the decoder's ceiling is ${limit}, at byte ${at}"
 
 // The byte offset the refusal is about, or `-1` for the encoder faults
 // that are about a caller's arguments rather than a stream.
@@ -100,7 +158,25 @@ impl Error for GifFault
 //     println("${giffault.offset_of(GifTooManyColors(300, 256))}")   // -1
 // ```
 pub fn offset_of(f: GifFault) -> Int []
-    todo("gif-nv.giffault.offset_of")
+    match f
+        GifBadSignature(at)            => at
+        GifUnknownBlock(at, _)         => at
+        GifUnknownExtension(at, _)     => at
+        GifTruncated(at, _)            => at
+        GifFrameOutsideScreen(at)      => at
+        GifIndexOutOfTable(at, _, _)   => at
+        GifNoColorTable(at)            => at
+        GifBadTableSize(at, _)         => at
+        GifBadCodeSize(at, _)          => at
+        GifLzwBadCode(at, _)           => at
+        GifLzwOverrun(at, _, _)        => at
+        GifLzwUnderrun(at, _, _)       => at
+        GifTooManyColors(_, _)         => 0 - 1
+        GifPixelCountWrong(_, _)       => 0 - 1
+        GifFrameTooLarge(_, _, _, _)   => 0 - 1
+        GifLoopCountOutOfRange(_)      => 0 - 1
+        GifCanvasTooLarge(at, _, _, _) => at
+        GifTooManyFrames(at, _, _)     => at
 
 // A short stable code for logs and metrics: `"bad_signature"`,
 // `"truncated"`, `"lzw_bad_code"`, and so on.
@@ -115,7 +191,25 @@ pub fn offset_of(f: GifFault) -> Int []
 //     println(giffault.code(GifTruncated(120, 4)))   // truncated
 // ```
 pub fn code(f: GifFault) -> Str []
-    todo("gif-nv.giffault.code")
+    match f
+        GifBadSignature(_)            => "bad_signature"
+        GifUnknownBlock(_, _)         => "unknown_block"
+        GifUnknownExtension(_, _)     => "unknown_extension"
+        GifTruncated(_, _)            => "truncated"
+        GifFrameOutsideScreen(_)      => "frame_outside_screen"
+        GifIndexOutOfTable(_, _, _)   => "index_out_of_table"
+        GifNoColorTable(_)            => "no_color_table"
+        GifBadTableSize(_, _)         => "bad_table_size"
+        GifBadCodeSize(_, _)          => "bad_code_size"
+        GifLzwBadCode(_, _)           => "lzw_bad_code"
+        GifLzwOverrun(_, _, _)        => "lzw_overrun"
+        GifLzwUnderrun(_, _, _)       => "lzw_underrun"
+        GifTooManyColors(_, _)        => "too_many_colors"
+        GifPixelCountWrong(_, _)      => "pixel_count_wrong"
+        GifFrameTooLarge(_, _, _, _)  => "frame_too_large"
+        GifLoopCountOutOfRange(_)     => "loop_count_out_of_range"
+        GifCanvasTooLarge(_, _, _, _) => "canvas_too_large"
+        GifTooManyFrames(_, _, _)     => "too_many_frames"
 
 // Whether feeding more bytes could still make this stream decode.
 //
@@ -132,7 +226,9 @@ pub fn code(f: GifFault) -> Str []
 //     println("${giffault.is_incomplete(GifBadSignature(0))}")        // false
 // ```
 pub fn is_incomplete(f: GifFault) -> Bool []
-    todo("gif-nv.giffault.is_incomplete")
+    match f
+        GifTruncated(_, _) => true
+        _                  => false
 
 // Whether this refusal is one that only strict decoding raises.
 //
@@ -150,4 +246,7 @@ pub fn is_incomplete(f: GifFault) -> Bool []
 //     println("${giffault.is_strict_only(GifUnknownExtension(30, 0x05))}")   // true
 // ```
 pub fn is_strict_only(f: GifFault) -> Bool []
-    todo("gif-nv.giffault.is_strict_only")
+    match f
+        GifUnknownExtension(_, _) => true
+        GifFrameOutsideScreen(_)  => true
+        _                         => false
