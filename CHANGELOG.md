@@ -5,7 +5,7 @@ All notable changes to gif-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
-## Unreleased
+## 0.1.0 — 2026-11-03
 
 ### Fixed
 
@@ -16,6 +16,8 @@ with the pre-1.0 rule that a breaking change bumps the MINOR number.
 ### Changed
 
 - Encoder and decoder error paths propagate with `!` instead of re-wrapping each `Err`, and the median-cut box choice, the nearest-colour search and the index check hold "none yet" as optionals instead of `-1`; no public signature or result changes.
+
+This release requires novo 0.23.0 or later.
 
 ## [0.1.0] — 2026-10-13
 
@@ -109,6 +111,10 @@ consumer needs a new arm; nothing else in the interface moved.
 - **`gifread` reports what a frame's bytes say, and nothing more.**
   Compositing the disposal methods, honouring the transparent index
   and converting the palette are the caller's, as the README says.
+
+## 0.0.3 — 2026-10-25
+
+A file that names a sibling module's type, function or constant now has the `use` line for that module (E2033, E2003).  No signature and no behaviour changed.
 
 ## 0.0.2 — 2026-09-28
 
