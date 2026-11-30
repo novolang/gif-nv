@@ -5,6 +5,14 @@ All notable changes to gif-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.1 — 2026-11-30
+
+### Changed
+
+- The sixteen-bit little-endian fields of the header, the image descriptor and the Graphic Control Extension are read with `bytes.read_u16_le` instead of a private helper; no public signature or result changes.
+
+This release requires novo 0.26.7 or later: `bytes.read_u16_le` takes a `Bytes` argument from that release on.
+
 ## 0.1.0 — 2026-11-03
 
 ### Fixed

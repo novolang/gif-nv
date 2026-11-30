@@ -300,11 +300,6 @@ fn byte_at(b: Bytes, i: Int) -> Int
         // `-1` is what an offset this function got wrong leaves behind.
         None    => 0 - 1
 
-// The little-endian sixteen-bit value at an offset within a buffer,
-// which is every multi-byte field a GIF stores.
-fn u16_at(b: Bytes, i: Int) -> Int
-    byte_at(b, i) + 256 * byte_at(b, i + 1)
-
 // Whether these bytes begin `GIF87a` or `GIF89a`.
 fn is_signature(b: Bytes) -> Bool
     if bytes.len(b) < 6
@@ -348,8 +343,8 @@ fn frame_of(r: GifReader, head: Bytes, indices: Bytes) -> GifFrame
     var transparent: ?Int = None
     if r.gce_transparent >= 0
         transparent = Some(r.gce_transparent)
-    GifFrame { left: u16_at(head, 1), top: u16_at(head, 3),
-               width: u16_at(head, 5), height: u16_at(head, 7),
+    GifFrame { left: bytes.read_u16_le(head, 1), top: bytes.read_u16_le(head, 3),
+               width: bytes.read_u16_le(head, 5), height: bytes.read_u16_le(head, 7),
                local_palette: local, interlaced: (packed & 0x40) != 0,
                transparent_index: transparent, delay_cs: r.gce_delay,
                disposal: gifframe.disposal_from_code(r.gce_disposal),
@@ -357,7 +352,7 @@ fn frame_of(r: GifReader, head: Bytes, indices: Bytes) -> GifFrame
 
 // An image's pixel count, from its descriptor.
 fn pixels_of(head: Bytes) -> Int
-    u16_at(head, 5) * u16_at(head, 7)
+    bytes.read_u16_le(head, 5) * bytes.read_u16_le(head, 7)
 
 // An image's LZW minimum code size, which is the last byte of its
 // fixed part.
@@ -441,7 +436,7 @@ fn ready_image(r: GifReader, at: Int) -> Result<Bytes, GifFault>
 fn tighten(r: GifReader, raw: Bytes, at: Int) -> Result<Bytes, GifFault>
     var pixels = bytes.clone(raw)
     if (byte_at(r.image_head, 9) & 0x40) != 0
-        pixels = deinterlace(raw, u16_at(r.image_head, 5), u16_at(r.image_head, 7))
+        pixels = deinterlace(raw, bytes.read_u16_le(r.image_head, 5), bytes.read_u16_le(r.image_head, 7))
     check_indices(pixels, table_of(r)!, at)
 
 // ── The turns of the loop ────────────────────────────────────────────
@@ -457,8 +452,8 @@ fn read_header(r: GifReader) -> ReadStep
         return ReadNo(GifBadSignature(at))
     if bytes.len(r.buf) < 13
         return ReadWant(r, at, at + 13)
-    let width = u16_at(r.buf, 6)
-    let height = u16_at(r.buf, 8)
+    let width = bytes.read_u16_le(r.buf, 6)
+    let height = bytes.read_u16_le(r.buf, 8)
     let packed = byte_at(r.buf, 10)
     let entries = table_entries_of(packed)
     if width < 1 or height < 1 or width * height > r.options.max_pixels
@@ -617,7 +612,7 @@ fn close_gce(r: GifReader, rest: Bytes, at: Int) -> ReadStep
         let packed = byte_at(payload, 0)
         disposal = (packed >> 2) & 0x07
         user = (packed & 0x02) != 0
-        delay = u16_at(payload, 1)
+        delay = bytes.read_u16_le(payload, 1)
         if (packed & 0x01) != 0
             transparent = byte_at(payload, 3)
     ReadMore(with_gce(r, rest, at + 1, delay, disposal, transparent, user), [])
@@ -972,4 +967,4 @@ fn probe_size_of(b: Bytes) -> ?(Int, Int)
         return None
     if bytes.len(b) < 13
         return None
-    Some((u16_at(b, 6), u16_at(b, 8)))
+    Some((bytes.read_u16_le(b, 6), bytes.read_u16_le(b, 8)))
